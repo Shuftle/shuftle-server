@@ -49,8 +49,10 @@ impl<G: Game> NewTable<G> {
     /// Returns why `players` does not fill every seat of the game exactly once.
     pub fn new(config: G::Config, players: Vec<(G::Seat, PlayerId)>) -> Result<Self, SeatingError> {
         for &seat in G::new(&config).seats() {
-            if !players.iter().any(|&(given, _)| given == seat) {
-                return Err(SeatingError(format!("seat {seat:?} is missing")));
+            match players.iter().filter(|&&(given, _)| given == seat).count() {
+                0 => return Err(SeatingError(format!("seat {seat:?} is missing"))),
+                1 => {}
+                _ => return Err(SeatingError(format!("seat {seat:?} is taken twice"))),
             }
         }
         Ok(Self {
