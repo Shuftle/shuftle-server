@@ -55,6 +55,14 @@ impl<G: Game> NewTable<G> {
                 _ => return Err(SeatingError(format!("seat {seat:?} is taken twice"))),
             }
         }
+        for (index, &(_, player)) in players.iter().enumerate() {
+            if players[..index]
+                .iter()
+                .any(|&(_, earlier)| earlier == player)
+            {
+                return Err(SeatingError(format!("player {player} holds two seats")));
+            }
+        }
         Ok(Self {
             config,
             seats: players,

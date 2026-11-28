@@ -53,4 +53,21 @@ proptest! {
 
         prop_assert!(table.is_err(), "a seating repeating a seat was accepted");
     }
+
+    #[test]
+    fn refuses_a_seating_with_a_player_in_two_seats(
+        seating in full_seating(),
+        twice in 0..4usize,
+        other in 1..4usize,
+    ) {
+        let mut seating = seating;
+        let player = seating.get(twice).map(|&(_, player)| player);
+        if let (Some(player), Some(entry)) = (player, seating.get_mut((twice + other) % 4)) {
+            entry.1 = player;
+        }
+
+        let table = NewTable::<Tressette>::new(Config::default(), seating);
+
+        prop_assert!(table.is_err(), "a seating with a player in two seats was accepted");
+    }
 }
