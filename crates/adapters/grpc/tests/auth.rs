@@ -23,7 +23,7 @@ use test_utils::{
 };
 use tokio::{
     task::JoinSet,
-    time::{Instant, advance, sleep, timeout},
+    time::{Instant, advance, pause, sleep, timeout},
 };
 use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
 use tonic_prost::ProstCodec;
@@ -137,20 +137,22 @@ async fn refuses_with_unavailable_when_keys_cannot_be_fetched() -> anyhow::Resul
 /// any timeout the server uses.
 const HANG_GUARD: Duration = Duration::from_mins(1);
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refuses_with_unavailable_when_keys_hang() -> anyhow::Result<()> {
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
 
     let address = spawn_server_with_keys(&hanging_key_endpoint().await?).await?;
+    pause();
     timeout(HANG_GUARD, ensure_unavailable(address, &token))
         .await
         .context("the call hung")?
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refetches_keys_older_than_max_age() -> anyhow::Result<()> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     let address = spawn_server_with_keys(keys.url()).await?;
+    pause();
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     ensure_accepted(address, &token)
         .await
@@ -173,10 +175,11 @@ const REFRESH_AHEAD: Duration = Duration::from_mins(2);
 /// How often the test checks the key server while waiting for a background fetch.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refreshes_keys_in_the_background_before_they_expire() -> anyhow::Result<()> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     let address = spawn_server_with_keys(keys.url()).await?;
+    pause();
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     ensure_accepted(address, &token)
         .await

@@ -37,5 +37,6 @@ async fn main() -> anyhow::Result<()> {
             _ = interrupt.recv() => {}
         }
     };
-    grpc::serve(listener, config.cors, config.auth, shutdown).await
+    let store = valkey::Store::connect(&config.valkey.url).await?;
+    grpc::serve(listener, config.cors, config.auth, store, shutdown).await
 }

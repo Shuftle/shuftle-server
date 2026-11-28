@@ -14,7 +14,9 @@ publish = false
 grpc = { path = "crates/adapters/grpc" }
 identity = { path = "crates/domain/identity" }
 proto = { path = "crates/adapters/proto" }
+tables = { path = "crates/domain/tables" }
 test-utils = { path = "crates/test-utils" }
+valkey = { path = "crates/adapters/valkey" }
 
 # gRPC and gRPC-Web, generated from the protocol submodule without protoc.
 tonic = "0.14"
@@ -58,6 +60,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 url = { version = "2", features = ["serde"] }
+
+# Live state.
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 
 # Domain identifiers.
 uuid = "1"

@@ -23,7 +23,9 @@ serde.workspace = true
 serde_json.workspace = true
 grpc.workspace = true
 tokio.workspace = true
+toml.workspace = true
 url.workspace = true
+valkey.workspace = true
 
 [lints]
 workspace = true

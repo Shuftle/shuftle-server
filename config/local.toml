@@ -8,3 +8,6 @@ allowed_origins = []
 issuer = "http://localhost:8180/realms/shuftle"
 audience = "shuftle-server"
 jwks_url = "http://localhost:8180/realms/shuftle/protocol/openid-connect/certs"
+
+[valkey]
+url = "redis://127.0.0.1:56379"
