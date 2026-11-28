@@ -679,6 +679,7 @@ dependencies = [
  "reqwest",
  "semver",
  "serde",
+ "shuftlib",
  "tables",
  "test-utils",
  "thiserror",
@@ -1492,6 +1493,8 @@ dependencies = [
  "prost-types",
  "protox",
  "semver",
+ "shuftlib",
+ "thiserror",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -2024,6 +2027,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shuftlib"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60dc00195dcf9721548240ad6e64ad2a57ffc8379185930fcd0d9396ea239890"
+dependencies = [
+ "rand",
+ "thiserror",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2174,6 +2187,9 @@ dependencies = [
 name = "tables"
 version = "0.0.0"
 dependencies = [
+ "identity",
+ "shuftlib",
+ "thiserror",
  "uuid",
 ]
 
@@ -2658,7 +2674,10 @@ name = "valkey"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "prost",
+ "proto",
  "redis",
+ "shuftlib",
  "tables",
  "thiserror",
  "url",

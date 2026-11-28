@@ -13,3 +13,10 @@ mod generated {
 
 /// The encoded descriptors of every protobuf file, for gRPC server reflection.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));
+
+pub mod tressette;
+
+/// A message breaks the protocol's rules: the reason says which.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Invalid(String);

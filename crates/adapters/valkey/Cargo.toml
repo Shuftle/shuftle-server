@@ -9,7 +9,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+prost.workspace = true
+proto.workspace = true
 redis.workspace = true
+shuftlib.workspace = true
 tables.workspace = true
 thiserror.workspace = true
 url.workspace = true
