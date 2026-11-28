@@ -2,7 +2,7 @@
 
 use proptest::{
     prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest},
-    sample::subsequence,
+    sample::{select, subsequence},
 };
 use proto::shuftle::tressette::v1alpha1 as wire;
 use shuftlib::tressette::{
@@ -61,5 +61,16 @@ proptest! {
         }
 
         prop_assert!(Config::try_from(config).is_err(), "a meaningless {field:?} was accepted");
+    }
+}
+
+proptest! {
+    #[test]
+    fn refuses_a_signal_listed_twice(config in config(), signal in select(Signal::ALL.to_vec())) {
+        let mut config = wire::Config::from(config);
+        let value = i32::from(wire::Signal::from(signal));
+        config.signals.extend([value, value]);
+
+        prop_assert!(Config::try_from(config).is_err(), "{signal} listed twice was accepted");
     }
 }
