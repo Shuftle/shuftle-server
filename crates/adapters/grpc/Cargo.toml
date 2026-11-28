@@ -1,5 +1,5 @@
 [package]
-name = "server"
+name = "grpc"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -41,7 +41,7 @@ testing = ["dep:proptest"]
 
 [dev-dependencies]
 proto = { workspace = true, features = ["client"] }
-server = { workspace = true, features = ["testing"] }
+grpc = { workspace = true, features = ["testing"] }
 semver.workspace = true
 test-utils.workspace = true
 bytes.workspace = true

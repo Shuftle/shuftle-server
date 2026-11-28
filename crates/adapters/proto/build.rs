@@ -10,7 +10,7 @@ use prost::Message;
 use semver::Version;
 
 fn main() -> anyhow::Result<()> {
-    let protocol = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("../../shuftle-protocol");
+    let protocol = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("../../../shuftle-protocol");
     let proto_root = protocol.join("proto");
     let version_file = protocol.join("version.txt");
     println!("cargo::rerun-if-changed={}", proto_root.display());

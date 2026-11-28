@@ -19,6 +19,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use grpc::config::{Auth, Cors};
 use http_body::Body;
 use http_body_util::Full;
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
@@ -39,7 +40,6 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 use serde::Serialize;
-use server::config::{Auth, Cors};
 use tokio::{net::TcpListener, runtime::Builder};
 use url::Url;
 
@@ -85,7 +85,7 @@ pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr
 async fn spawn(cors: Cors, jwks_url: Url) -> anyhow::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    tokio::spawn(server::serve(
+    tokio::spawn(grpc::serve(
         listener,
         cors,
         test_auth(jwks_url)?,

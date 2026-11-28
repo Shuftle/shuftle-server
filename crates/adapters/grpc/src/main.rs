@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::Context;
 use clap::Parser;
-use server::config::Config;
+use grpc::config::Config;
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -37,5 +37,5 @@ async fn main() -> anyhow::Result<()> {
             _ = interrupt.recv() => {}
         }
     };
-    server::serve(listener, config.cors, config.auth, shutdown).await
+    grpc::serve(listener, config.cors, config.auth, shutdown).await
 }

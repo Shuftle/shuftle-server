@@ -8,7 +8,7 @@ use test_utils::spawn_server;
 
 #[tokio::test]
 async fn get_version_returns_the_version_of_the_protocol_submodule() -> anyhow::Result<()> {
-    let file = include_str!("../../../shuftle-protocol/version.txt");
+    let file = include_str!("../../../../shuftle-protocol/version.txt");
     let expected = semver::Version::parse(file.trim())?;
     let address = spawn_server().await?;
 

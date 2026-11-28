@@ -3,13 +3,13 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use anyhow::ensure;
+use grpc::config::{
+    AllowedOrigin, Auth, Config, Cors,
+    test_utils::{canonical_origin, origin_parts},
+};
 use proptest::{
     prop_assert, prop_oneof, proptest, sample,
     strategy::{Just, Strategy},
-};
-use server::config::{
-    AllowedOrigin, Auth, Config, Cors,
-    test_utils::{canonical_origin, origin_parts},
 };
 use url::Url;
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/adapters/*", "crates/test-utils"]
 
 [workspace.package]
 version = "0.0.0"
@@ -11,8 +11,8 @@ repository = "https://github.com/shuftle/shuftle-server"
 publish = false
 
 [workspace.dependencies]
-proto = { path = "crates/proto" }
-server = { path = "crates/server" }
+grpc = { path = "crates/adapters/grpc" }
+proto = { path = "crates/adapters/proto" }
 test-utils = { path = "crates/test-utils" }
 
 # gRPC and gRPC-Web, generated from the protocol submodule without protoc.
