@@ -20,6 +20,9 @@ thiserror.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [build-dependencies]
 prost.workspace = true
 anyhow.workspace = true

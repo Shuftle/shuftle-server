@@ -1489,6 +1489,7 @@ name = "proto"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "proptest",
  "prost",
  "prost-types",
  "protox",
