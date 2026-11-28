@@ -1,6 +1,6 @@
 //! Matchmaking: players queue for a table.
 
-use shuftle_proto::shuftle::matchmaking::v1alpha1::{
+use proto::shuftle::matchmaking::v1alpha1::{
     AcceptMatchRequest, AcceptMatchResponse, DeclineMatchRequest, DeclineMatchResponse,
     EnqueueRequest, EnqueueResponse, matchmaking_service_server::MatchmakingService,
 };

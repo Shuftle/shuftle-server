@@ -11,7 +11,7 @@ use auth::AuthLayer;
 use config::{Auth, Cors};
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use matchmaking::Matchmaking;
-use shuftle_proto::{
+use proto::{
     PROTOCOL_VERSION,
     shuftle::matchmaking::v1alpha1::matchmaking_service_server::MatchmakingServiceServer,
     shuftle::version::v1::{
@@ -70,7 +70,7 @@ pub async fn serve(
     #[cfg(feature = "dev")]
     let router = router.add_service(
         tonic_reflection::server::Builder::configure()
-            .register_encoded_file_descriptor_set(shuftle_proto::FILE_DESCRIPTOR_SET)
+            .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
             .build_v1()
             .context("building the reflection service")?,
     );

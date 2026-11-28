@@ -1,7 +1,7 @@
 //! The version service.
 
 use anyhow::ensure;
-use shuftle_proto::shuftle::version::v1::{
+use proto::shuftle::version::v1::{
     GetVersionRequest, Version, version_service_client::VersionServiceClient,
 };
 use test_utils::spawn_server;

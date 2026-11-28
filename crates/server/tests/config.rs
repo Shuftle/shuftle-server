@@ -7,7 +7,7 @@ use proptest::{
     prop_assert, prop_oneof, proptest, sample,
     strategy::{Just, Strategy},
 };
-use shuftle_server::config::{
+use server::config::{
     AllowedOrigin, Auth, Config, Cors,
     test_utils::{canonical_origin, origin_parts},
 };

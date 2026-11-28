@@ -39,7 +39,7 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 use serde::Serialize;
-use shuftle_server::config::{Auth, Cors};
+use server::config::{Auth, Cors};
 use tokio::{net::TcpListener, runtime::Builder};
 use url::Url;
 
@@ -85,7 +85,7 @@ pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr
 async fn spawn(cors: Cors, jwks_url: Url) -> anyhow::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    tokio::spawn(shuftle_server::serve(
+    tokio::spawn(server::serve(
         listener,
         cors,
         test_auth(jwks_url)?,

@@ -11,8 +11,8 @@ repository = "https://github.com/shuftle/shuftle-server"
 publish = false
 
 [workspace.dependencies]
-shuftle-proto = { path = "crates/shuftle-proto" }
-shuftle-server = { path = "crates/shuftle-server" }
+proto = { path = "crates/proto" }
+server = { path = "crates/server" }
 test-utils = { path = "crates/test-utils" }
 
 # gRPC and gRPC-Web, generated from the protocol submodule without protoc.

@@ -1354,6 +1354,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "proto"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "prost-types",
+ "protox",
+ "semver",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "protox"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1823,6 +1837,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "server"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "headers",
+ "http",
+ "http-body-util",
+ "hyper-util",
+ "jsonwebtoken",
+ "proptest",
+ "prost",
+ "prost-types",
+ "proto",
+ "reqwest",
+ "semver",
+ "serde",
+ "server",
+ "test-utils",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-reflection",
+ "tonic-web",
+ "tower-http 0.7.1",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1838,54 +1886,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "shuftle-proto"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "prost",
- "prost-types",
- "protox",
- "semver",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "shuftle-server"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "headers",
- "http",
- "http-body-util",
- "hyper-util",
- "jsonwebtoken",
- "proptest",
- "prost",
- "prost-types",
- "reqwest",
- "semver",
- "serde",
- "shuftle-proto",
- "shuftle-server",
- "test-utils",
- "thiserror",
- "tokio",
- "toml",
- "tonic",
- "tonic-prost",
- "tonic-reflection",
- "tonic-web",
- "tower-http 0.7.1",
- "tower-layer",
- "tower-service",
- "url",
-]
 
 [[package]]
 name = "signal-hook-registry"
@@ -2064,7 +2064,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "shuftle-server",
+ "server",
  "tokio",
  "url",
 ]
