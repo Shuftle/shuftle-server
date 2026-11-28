@@ -14,7 +14,7 @@ use proptest::{
 use prost::Message;
 use prost_types::FileDescriptorSet;
 use shuftle_proto::FILE_DESCRIPTOR_SET;
-use shuftle_proto::shuftle::matchmaking::v1::{
+use shuftle_proto::shuftle::matchmaking::v1alpha1::{
     EnqueueRequest, matchmaking_service_client::MatchmakingServiceClient,
 };
 use test_utils::{

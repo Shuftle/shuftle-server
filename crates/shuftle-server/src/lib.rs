@@ -13,7 +13,7 @@ use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use matchmaking::Matchmaking;
 use shuftle_proto::{
     PROTOCOL_VERSION,
-    shuftle::matchmaking::v1::matchmaking_service_server::MatchmakingServiceServer,
+    shuftle::matchmaking::v1alpha1::matchmaking_service_server::MatchmakingServiceServer,
     shuftle::version::v1::{
         self, GetVersionRequest, GetVersionResponse,
         version_service_server::{VersionService, VersionServiceServer},

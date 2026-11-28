@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     tonic_prost_build::configure()
         .client_mod_attribute(".", "#[cfg(feature = \"client\")]")
         // Keeps the stream message small: a snapshot is far larger than the other variants.
-        .boxed(".shuftle.table.v1.SubscribeResponse.kind.snapshot")
+        .boxed(".shuftle.table.v1alpha1.SubscribeResponse.kind.snapshot")
         .include_file("protos.rs")
         .compile_fds(descriptors)?;
 
