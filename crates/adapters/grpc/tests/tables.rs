@@ -6,7 +6,7 @@ use anyhow::ensure;
 use proto::shuftle::table::v1alpha1::{
     SubscribeRequest, TableId, table_service_client::TableServiceClient,
 };
-use test_utils::{Claims, TestKey, spawn_server};
+use test_utils::{Claims, TestKey, check_against_server, not_a_uuid, spawn_server};
 use tonic::{Code, Request, Status, metadata::MetadataValue};
 use uuid::Uuid;
 
@@ -66,4 +66,20 @@ async fn subscribing_without_a_table_id_is_an_invalid_argument() -> anyhow::Resu
         "got {result:?}, expected INVALID_ARGUMENT saying table_id is missing"
     );
     Ok(())
+}
+
+#[test]
+fn subscribing_with_a_malformed_table_id_is_an_invalid_argument() -> anyhow::Result<()> {
+    check_against_server(file!(), &not_a_uuid(), |address, value| async move {
+        let result = subscribe(address, Some(TableId { value })).await?;
+
+        ensure!(
+            result.as_ref().is_err_and(|status| {
+                status.code() == Code::InvalidArgument
+                    && status.message() == "table_id is not a table id"
+            }),
+            "got {result:?}, expected INVALID_ARGUMENT saying table_id is not a table id"
+        );
+        Ok(())
+    })
 }

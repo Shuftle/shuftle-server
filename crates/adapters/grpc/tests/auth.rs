@@ -19,7 +19,7 @@ use proto::shuftle::matchmaking::v1alpha1::{
 };
 use test_utils::{
     Claims, KeyServer, TestKey, check_against_server, failing_key_endpoint, hanging_key_endpoint,
-    spawn_server, spawn_server_with_keys,
+    not_a_uuid, spawn_server, spawn_server_with_keys,
 };
 use tokio::{
     task::JoinSet,
@@ -27,7 +27,6 @@ use tokio::{
 };
 use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
 use tonic_prost::ProstCodec;
-use uuid::Uuid;
 
 /// What the server tells callers whose token it refuses.
 const SIGN_IN_AGAIN: &str = "invalid access token, sign in again";
@@ -374,8 +373,7 @@ fn refuses_expired_tokens() -> anyhow::Result<()> {
 #[test]
 fn refuses_tokens_whose_subject_is_not_a_player_id() -> anyhow::Result<()> {
     let valid = Claims::valid(PLAYER)?;
-    let not_a_uuid = "\\PC{0,40}".prop_filter("a UUID", |sub| Uuid::parse_str(sub).is_err());
-    check_against_server(file!(), &not_a_uuid, |address, sub| {
+    check_against_server(file!(), &not_a_uuid(), |address, sub| {
         let token = TestKey::published().and_then(|key| {
             key.sign(&Claims {
                 sub,

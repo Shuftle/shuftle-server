@@ -42,6 +42,7 @@ use proptest::{
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, runtime::Builder};
 use url::Url;
+use uuid::Uuid;
 use valkey::Store;
 
 /// Starts the server on a free port of this machine, refusing every browser page, and returns its
@@ -478,4 +479,9 @@ fn encode(keys: &RwLock<JwkSet>) -> anyhow::Result<Bytes> {
         .read()
         .map_err(|error| anyhow!("reading the published keys: {error}"))?;
     Ok(Bytes::from(serde_json::to_vec(&*keys)?))
+}
+
+/// Text that is not a UUID: up to 40 printable characters in any script.
+pub fn not_a_uuid() -> impl Strategy<Value = String> {
+    "\\PC{0,40}".prop_filter("a UUID", |text| Uuid::parse_str(text).is_err())
 }
