@@ -48,6 +48,11 @@ impl<G: Game> NewTable<G> {
     ///
     /// Returns why `players` does not fill every seat of the game exactly once.
     pub fn new(config: G::Config, players: Vec<(G::Seat, PlayerId)>) -> Result<Self, SeatingError> {
+        for &seat in G::new(&config).seats() {
+            if !players.iter().any(|&(given, _)| given == seat) {
+                return Err(SeatingError(format!("seat {seat:?} is missing")));
+            }
+        }
         Ok(Self {
             config,
             seats: players,
@@ -65,9 +70,10 @@ impl<G: Game> NewTable<G> {
     }
 }
 
-/// Why players do not fill every seat of a game exactly once.
+/// Players do not fill every seat of a game exactly once: the reason says how.
 #[derive(Debug, Error)]
-pub enum SeatingError {}
+#[error("{0}")]
+pub struct SeatingError(String);
 
 /// A table in play.
 pub struct Table<G: Game> {

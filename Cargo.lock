@@ -2188,6 +2188,7 @@ name = "tables"
 version = "0.0.0"
 dependencies = [
  "identity",
+ "proptest",
  "shuftlib",
  "thiserror",
  "uuid",
