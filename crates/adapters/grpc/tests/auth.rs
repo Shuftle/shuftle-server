@@ -27,6 +27,7 @@ use tokio::{
 };
 use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
 use tonic_prost::ProstCodec;
+use uuid::Uuid;
 
 /// What the server tells callers whose token it refuses.
 const SIGN_IN_AGAIN: &str = "invalid access token, sign in again";
@@ -360,6 +361,21 @@ fn refuses_expired_tokens() -> anyhow::Result<()> {
         let token = TestKey::published().and_then(|key| {
             key.sign(&Claims {
                 exp,
+                ..valid.clone()
+            })
+        });
+        async move { ensure_refused(address, &token?).await }
+    })
+}
+
+#[test]
+fn refuses_tokens_whose_subject_is_not_a_player_id() -> anyhow::Result<()> {
+    let valid = Claims::valid(PLAYER)?;
+    let not_a_uuid = "\\PC{0,40}".prop_filter("a UUID", |sub| Uuid::parse_str(sub).is_err());
+    check_against_server(file!(), &not_a_uuid, |address, sub| {
+        let token = TestKey::published().and_then(|key| {
+            key.sign(&Claims {
+                sub,
                 ..valid.clone()
             })
         });

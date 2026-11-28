@@ -18,6 +18,7 @@ headers.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 http.workspace = true
+identity.workspace = true
 serde.workspace = true
 proto.workspace = true
 thiserror.workspace = true
@@ -52,6 +53,7 @@ tokio = { workspace = true, features = ["test-util"] }
 prost.workspace = true
 prost-types.workspace = true
 tonic-prost.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

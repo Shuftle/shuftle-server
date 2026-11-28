@@ -10,11 +10,12 @@ use std::{
 use anyhow::{Context as _, anyhow};
 use headers::{Authorization, HeaderMapExt, authorization::Bearer};
 use http::{HeaderMap, Request, Response};
+use identity::PlayerId;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{Jwk, JwkSet},
 };
-use serde::de::IgnoredAny;
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::{sync::Mutex, time::Instant};
 use tonic::Status;
@@ -103,7 +104,7 @@ where
                 return inner.call(request).await;
             }
             match authenticate(&keys, &validation, request.headers()).await {
-                Ok(()) => inner.call(request).await,
+                Ok(_player) => inner.call(request).await,
                 Err(refusal) => Ok(refusal.into_status().into_http()),
             }
         })
@@ -118,12 +119,20 @@ fn validation(auth: &Auth) -> Validation {
     validation
 }
 
-/// Checks the access token in `headers` against `validation`.
+/// The claims of an access token the server reads.
+#[derive(Debug, Deserialize)]
+struct Claims {
+    /// The player's id at the identity provider.
+    sub: String,
+}
+
+/// Checks the access token in `headers` against `validation`, returning the player it was issued
+/// to.
 async fn authenticate(
     keys: &Arc<SigningKeys>,
     validation: &Validation,
     headers: &HeaderMap,
-) -> Result<(), Refusal> {
+) -> Result<PlayerId, Refusal> {
     let Authorization(bearer) = headers
         .typed_try_get::<Authorization<Bearer>>()
         .context("authorization is not a Bearer token")
@@ -142,10 +151,15 @@ async fn authenticate(
     let key = DecodingKey::from_jwk(&jwk)
         .with_context(|| format!("unusable signing key {kid}"))
         .map_err(Refusal::Unavailable)?;
-    decode::<IgnoredAny>(bearer.token(), &key, validation)
+    let claims = decode::<Claims>(bearer.token(), &key, validation)
         .with_context(|| format!("verifying the token signed by key {kid}"))
-        .map_err(Refusal::Unauthenticated)?;
-    Ok(())
+        .map_err(Refusal::Unauthenticated)?
+        .claims;
+    claims
+        .sub
+        .parse()
+        .with_context(|| format!("the token's subject {:?} is not a player id", claims.sub))
+        .map_err(Refusal::Unauthenticated)
 }
 
 /// How long fetching the signing keys may take before the call is refused as unavailable.
