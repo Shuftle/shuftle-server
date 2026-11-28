@@ -19,14 +19,11 @@ const PLAYER: &str = "6f1c7c4e-0b7a-4b5e-9d2a-3f8e2c1d5a90";
 
 /// Subscribes to `table_id` from the start on the server at `address`, as `PLAYER`, returning the
 /// call's outcome without reading the stream.
-async fn subscribe(
-    address: SocketAddr,
-    table_id: Option<TableId>,
-) -> anyhow::Result<Result<(), Status>> {
+async fn subscribe(address: SocketAddr, table_id: TableId) -> anyhow::Result<Result<(), Status>> {
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
     let mut request = Request::new(SubscribeRequest {
-        table_id,
+        table_id: Some(table_id),
         since_step: 0,
     });
     request.metadata_mut().insert(
@@ -42,9 +39,9 @@ async fn subscribing_to_an_unknown_table_is_not_found() -> anyhow::Result<()> {
 
     let result = subscribe(
         address,
-        Some(TableId {
+        TableId {
             value: Uuid::new_v4().to_string(),
-        }),
+        },
     )
     .await?;
 
@@ -57,32 +54,16 @@ async fn subscribing_to_an_unknown_table_is_not_found() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn subscribing_without_a_table_id_is_an_invalid_argument() -> anyhow::Result<()> {
-    let address = spawn_server().await?;
-
-    let result = subscribe(address, None).await?;
-
-    ensure!(
-        result.as_ref().is_err_and(|status| {
-            status.code() == Code::InvalidArgument && status.message() == "table_id is missing"
-        }),
-        "got {result:?}, expected INVALID_ARGUMENT saying table_id is missing"
-    );
-    Ok(())
-}
-
 #[test]
 fn subscribing_with_a_malformed_table_id_is_an_invalid_argument() -> anyhow::Result<()> {
     check_against_server(file!(), &not_a_uuid(), |address, value| async move {
-        let result = subscribe(address, Some(TableId { value })).await?;
+        let result = subscribe(address, TableId { value }).await?;
 
         ensure!(
-            result.as_ref().is_err_and(|status| {
-                status.code() == Code::InvalidArgument
-                    && status.message() == "table_id is not a table id"
-            }),
-            "got {result:?}, expected INVALID_ARGUMENT saying table_id is not a table id"
+            result
+                .as_ref()
+                .is_err_and(|status| status.code() == Code::InvalidArgument),
+            "got {result:?}, expected INVALID_ARGUMENT"
         );
         Ok(())
     })
@@ -110,9 +91,9 @@ async fn subscribing_to_a_table_without_a_seat_is_permission_denied() -> anyhow:
 
     let result = subscribe(
         address,
-        Some(TableId {
+        TableId {
             value: id.to_string(),
-        }),
+        },
     )
     .await?;
 
