@@ -13,13 +13,16 @@ use uuid::Uuid;
 /// A player id as the identity provider issues it.
 const PLAYER: &str = "6f1c7c4e-0b7a-4b5e-9d2a-3f8e2c1d5a90";
 
-/// Subscribes to `table` from the start on the server at `address`, as `PLAYER`, returning the
+/// Subscribes to `table_id` from the start on the server at `address`, as `PLAYER`, returning the
 /// call's outcome without reading the stream.
-async fn subscribe(address: SocketAddr, table: String) -> anyhow::Result<Result<(), Status>> {
+async fn subscribe(
+    address: SocketAddr,
+    table_id: Option<TableId>,
+) -> anyhow::Result<Result<(), Status>> {
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
     let mut request = Request::new(SubscribeRequest {
-        table_id: Some(TableId { value: table }),
+        table_id,
         since_step: 0,
     });
     request.metadata_mut().insert(
@@ -33,13 +36,34 @@ async fn subscribe(address: SocketAddr, table: String) -> anyhow::Result<Result<
 async fn subscribing_to_an_unknown_table_is_not_found() -> anyhow::Result<()> {
     let address = spawn_server().await?;
 
-    let result = subscribe(address, Uuid::new_v4().to_string()).await?;
+    let result = subscribe(
+        address,
+        Some(TableId {
+            value: Uuid::new_v4().to_string(),
+        }),
+    )
+    .await?;
 
     ensure!(
         result
             .as_ref()
             .is_err_and(|status| status.code() == Code::NotFound),
         "got {result:?}, expected NOT_FOUND"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscribing_without_a_table_id_is_an_invalid_argument() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+
+    let result = subscribe(address, None).await?;
+
+    ensure!(
+        result.as_ref().is_err_and(|status| {
+            status.code() == Code::InvalidArgument && status.message() == "table_id is missing"
+        }),
+        "got {result:?}, expected INVALID_ARGUMENT saying table_id is missing"
     );
     Ok(())
 }
