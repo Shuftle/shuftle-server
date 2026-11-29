@@ -3,6 +3,7 @@
 mod auth;
 pub mod config;
 mod matchmaking;
+mod table;
 
 use std::time::Duration;
 
@@ -11,14 +12,16 @@ use auth::AuthLayer;
 use config::{Auth, Cors};
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use matchmaking::Matchmaking;
-use shuftle_proto::{
+use proto::{
     PROTOCOL_VERSION,
-    shuftle::matchmaking::v1::matchmaking_service_server::MatchmakingServiceServer,
+    shuftle::matchmaking::v1alpha1::matchmaking_service_server::MatchmakingServiceServer,
+    shuftle::table::v1alpha1::table_service_server::TableServiceServer,
     shuftle::version::v1::{
         self, GetVersionRequest, GetVersionResponse,
         version_service_server::{VersionService, VersionServiceServer},
     },
 };
+use table::Tables;
 use tokio::net::TcpListener;
 use tonic::{
     Request, Response, Status,
@@ -26,6 +29,7 @@ use tonic::{
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use valkey::Store;
 
 /// How long browsers may reuse a preflight's answer: a day, as tonic-web's former built-in CORS
 /// support used. Browsers may cap it lower.
@@ -49,7 +53,8 @@ const EXPOSED_HEADERS: [HeaderName; 3] = [
 ];
 
 /// Serves every service on `listener`, over gRPC and gRPC-Web to the browser pages `cors` allows,
-/// until `shutdown` completes. Calls outside the public services need a token `auth` accepts.
+/// until `shutdown` completes, keeping live state in `store`. Calls outside the public services
+/// need a token `auth` accepts.
 ///
 /// # Errors
 ///
@@ -58,6 +63,7 @@ pub async fn serve(
     listener: TcpListener,
     cors: Cors,
     auth: Auth,
+    store: Store,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let router = Server::builder()
@@ -66,11 +72,12 @@ pub async fn serve(
         .layer(GrpcWebLayer::new())
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
         .add_service(VersionServiceServer::new(Version))
-        .add_service(MatchmakingServiceServer::new(Matchmaking));
+        .add_service(MatchmakingServiceServer::new(Matchmaking))
+        .add_service(TableServiceServer::new(Tables { store }));
     #[cfg(feature = "dev")]
     let router = router.add_service(
         tonic_reflection::server::Builder::configure()
-            .register_encoded_file_descriptor_set(shuftle_proto::FILE_DESCRIPTOR_SET)
+            .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
             .build_v1()
             .context("building the reflection service")?,
     );

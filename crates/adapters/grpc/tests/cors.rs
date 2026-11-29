@@ -1,6 +1,7 @@
 //! Cross-origin access for browser pages.
 
 use bytes::Bytes;
+use grpc::config::{AllowedOrigin, Cors, test_utils::canonical_origin};
 use http::{
     HeaderMap, HeaderName, Method, Request,
     header::{
@@ -11,7 +12,6 @@ use http::{
 };
 use http_body_util::{Empty, Full};
 use proptest::{collection, prop_assert, proptest, strategy::Strategy, test_runner::TestCaseError};
-use shuftle_server::config::{AllowedOrigin, Cors, test_utils::canonical_origin};
 use test_utils::{EMPTY_MESSAGE, GRPC_WEB, block_on, http2_client, spawn_server_with_cors};
 
 /// The response headers browser pages must be able to read: the call's gRPC status.

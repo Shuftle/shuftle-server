@@ -13,17 +13,17 @@ use proptest::{
 };
 use prost::Message;
 use prost_types::FileDescriptorSet;
-use shuftle_proto::FILE_DESCRIPTOR_SET;
-use shuftle_proto::shuftle::matchmaking::v1::{
+use proto::FILE_DESCRIPTOR_SET;
+use proto::shuftle::matchmaking::v1alpha1::{
     EnqueueRequest, matchmaking_service_client::MatchmakingServiceClient,
 };
 use test_utils::{
     Claims, KeyServer, TestKey, check_against_server, failing_key_endpoint, hanging_key_endpoint,
-    spawn_server, spawn_server_with_keys,
+    not_a_uuid, spawn_server, spawn_server_with_keys,
 };
 use tokio::{
     task::JoinSet,
-    time::{Instant, advance, sleep, timeout},
+    time::{Instant, advance, pause, sleep, timeout},
 };
 use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
 use tonic_prost::ProstCodec;
@@ -136,20 +136,22 @@ async fn refuses_with_unavailable_when_keys_cannot_be_fetched() -> anyhow::Resul
 /// any timeout the server uses.
 const HANG_GUARD: Duration = Duration::from_mins(1);
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refuses_with_unavailable_when_keys_hang() -> anyhow::Result<()> {
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
 
     let address = spawn_server_with_keys(&hanging_key_endpoint().await?).await?;
+    pause();
     timeout(HANG_GUARD, ensure_unavailable(address, &token))
         .await
         .context("the call hung")?
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refetches_keys_older_than_max_age() -> anyhow::Result<()> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     let address = spawn_server_with_keys(keys.url()).await?;
+    pause();
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     ensure_accepted(address, &token)
         .await
@@ -172,10 +174,11 @@ const REFRESH_AHEAD: Duration = Duration::from_mins(2);
 /// How often the test checks the key server while waiting for a background fetch.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn refreshes_keys_in_the_background_before_they_expire() -> anyhow::Result<()> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     let address = spawn_server_with_keys(keys.url()).await?;
+    pause();
     let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
     ensure_accepted(address, &token)
         .await
@@ -360,6 +363,20 @@ fn refuses_expired_tokens() -> anyhow::Result<()> {
         let token = TestKey::published().and_then(|key| {
             key.sign(&Claims {
                 exp,
+                ..valid.clone()
+            })
+        });
+        async move { ensure_refused(address, &token?).await }
+    })
+}
+
+#[test]
+fn refuses_tokens_whose_subject_is_not_a_player_id() -> anyhow::Result<()> {
+    let valid = Claims::valid(PLAYER)?;
+    check_against_server(file!(), &not_a_uuid(), |address, sub| {
+        let token = TestKey::published().and_then(|key| {
+            key.sign(&Claims {
+                sub,
                 ..valid.clone()
             })
         });

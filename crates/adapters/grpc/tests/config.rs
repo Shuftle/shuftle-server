@@ -3,13 +3,13 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use anyhow::ensure;
+use grpc::config::{
+    AllowedOrigin, Auth, Config, Cors, Valkey,
+    test_utils::{canonical_origin, origin_parts},
+};
 use proptest::{
     prop_assert, prop_oneof, proptest, sample,
     strategy::{Just, Strategy},
-};
-use shuftle_server::config::{
-    AllowedOrigin, Auth, Config, Cors,
-    test_utils::{canonical_origin, origin_parts},
 };
 use url::Url;
 
@@ -25,6 +25,9 @@ fn reads_the_listen_address() -> anyhow::Result<()> {
         issuer = "https://keycloak.example/realms/shuftle"
         audience = "shuftle-server"
         jwks_url = "https://keycloak.example/realms/shuftle/protocol/openid-connect/certs"
+
+        [valkey]
+        url = "redis://valkey.example:6379"
     "#
     .parse()?;
 
@@ -39,6 +42,9 @@ fn reads_the_listen_address() -> anyhow::Result<()> {
             jwks_url: Url::parse(
                 "https://keycloak.example/realms/shuftle/protocol/openid-connect/certs",
             )?,
+        },
+        valkey: Valkey {
+            url: Url::parse("redis://valkey.example:6379")?,
         },
     };
     ensure!(actual == expected, "got {actual:?}, expected {expected:?}");
