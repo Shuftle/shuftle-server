@@ -1,13 +1,26 @@
 //! Tressette messages: converting between the protocol's types and shuftlib's.
 
+use std::num::TryFromIntError;
+
+use anyhow::{Context, bail};
 use proptest::{
     prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest},
     strategy::Union,
+    test_runner::TestCaseError,
 };
 use proto::shuftle::{cards::v1alpha1 as cards_wire, tressette::v1alpha1 as wire};
 use shuftlib::{
-    testing::{action_strategy, config_strategy, deal_strategy, signal_strategy},
-    tressette::{Action, Config, Deal, declaration::Declaration},
+    cards::italian::ItalianCard,
+    engine::{Observation, Status, Viewer, Waiting},
+    testing::{
+        action_strategy, config_strategy, deal_strategy, played_session_strategy, seat_strategy,
+        signal_strategy,
+    },
+    tressette::{
+        Action, Config, Deal, Outcome, PerSeat, PerTeam, Seat, Team, TressetteCard, View,
+        declaration::{Declaration, DeclarationSeen},
+        signal::Signal,
+    },
 };
 
 proptest! {
@@ -208,5 +221,223 @@ proptest! {
         let broken = break_action(action, defect);
 
         prop_assert!(Action::try_from(broken).is_err(), "an action with {defect:?} was accepted");
+    }
+}
+
+/// A view as the protocol carries it, read back into shuftlib's types.
+#[derive(Debug, PartialEq)]
+struct ReadView {
+    status: Status<Seat, Outcome>,
+    hand: Vec<TressetteCard>,
+    hand_sizes: PerSeat<usize>,
+    trick: Option<(Seat, Vec<TressetteCard>, Option<Signal>)>,
+    last_trick: Option<(Seat, Vec<TressetteCard>, Seat, Option<Signal>)>,
+    tricks_taken: PerTeam<usize>,
+    score: PerTeam<u8>,
+    dealer: Option<Seat>,
+    legal_cards: Vec<TressetteCard>,
+    declarable: Vec<Declaration>,
+    leads: Vec<(TressetteCard, Signal)>,
+    declared: PerSeat<Vec<DeclarationSeen>>,
+}
+
+/// What reading `view` back from the protocol must give.
+fn expected(view: &View) -> ReadView {
+    ReadView {
+        status: view.status(),
+        hand: view.hand().to_vec(),
+        hand_sizes: view.hand_sizes(),
+        trick: view.trick().map(|trick| {
+            let cards = trick.plays().map(|(_, card)| card).collect();
+            (trick.leader(), cards, trick.signal())
+        }),
+        last_trick: view.last_trick().map(|trick| {
+            let cards = trick.plays().map(|(_, card)| card).collect();
+            (trick.leader(), cards, trick.taker(), trick.signal())
+        }),
+        tricks_taken: view.tricks_taken(),
+        score: view.score(),
+        dealer: view.dealer(),
+        legal_cards: view.legal_cards(),
+        declarable: view.declarable().to_vec(),
+        leads: view.leads().to_vec(),
+        declared: view.declared().clone(),
+    }
+}
+
+/// Reads a view the way the protocol documents its fields.
+fn read_view(view: wire::View) -> anyhow::Result<ReadView> {
+    Ok(ReadView {
+        status: read_status(view.status.context("the view has no status")?)?,
+        hand: read_cards(view.hand)?,
+        hand_sizes: read_per_seat(view.hand_sizes.context("the view has no hand sizes")?)?,
+        trick: view
+            .trick
+            .map(|trick| -> anyhow::Result<_> {
+                Ok((
+                    read_seat(trick.leader)?,
+                    read_cards(trick.cards)?,
+                    trick.signal.map(read_signal).transpose()?,
+                ))
+            })
+            .transpose()?,
+        last_trick: view
+            .last_trick
+            .map(|trick| -> anyhow::Result<_> {
+                Ok((
+                    read_seat(trick.leader)?,
+                    read_cards(trick.cards)?,
+                    read_seat(trick.taker)?,
+                    trick.signal.map(read_signal).transpose()?,
+                ))
+            })
+            .transpose()?,
+        tricks_taken: read_per_team(view.tricks_taken.context("the view has no tricks taken")?)?,
+        score: read_per_team(view.score.context("the view has no score")?)?,
+        dealer: view.dealer.map(read_seat).transpose()?,
+        legal_cards: read_cards(view.legal_cards)?,
+        declarable: view
+            .declarable
+            .into_iter()
+            .map(Declaration::try_from)
+            .collect::<Result<_, _>>()?,
+        leads: view
+            .leads
+            .into_iter()
+            .map(|lead| -> anyhow::Result<_> {
+                let card = lead.card.context("a lead option has no card")?;
+                Ok((read_card(card)?, read_signal(lead.signal)?))
+            })
+            .collect::<anyhow::Result<_>>()?,
+        declared: read_declared(view.declared.context("the view has no declarations")?)?,
+    })
+}
+
+fn read_status(status: wire::Status) -> anyhow::Result<Status<Seat, Outcome>> {
+    Ok(match status.kind.context("the status has no kind")? {
+        wire::status::Kind::AwaitingDeal(_) => Status::Chance,
+        wire::status::Kind::ToAct(to_act) => {
+            let seats = to_act
+                .seats
+                .into_iter()
+                .map(read_seat)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Status::ToAct(Waiting::new(seats).context("no seat is waited on, or one twice")?)
+        }
+        wire::status::Kind::Over(over) => {
+            let outcome = over.outcome.context("the game is over with no outcome")?;
+            Status::Over(Outcome {
+                winner: read_team(outcome.winner)?,
+                score: read_per_team(outcome.score.context("the outcome has no score")?)?,
+                forfeited: outcome.forfeited.map(read_seat).transpose()?,
+            })
+        }
+    })
+}
+
+fn read_seat(value: i32) -> anyhow::Result<Seat> {
+    Ok(Seat::try_from(wire::Seat::try_from(value)?)?)
+}
+
+fn read_team(value: i32) -> anyhow::Result<Team> {
+    match wire::Team::try_from(value)? {
+        wire::Team::Unspecified => bail!("the team is unspecified"),
+        wire::Team::NorthSouth => Ok(Team::NorthSouth),
+        wire::Team::EastWest => Ok(Team::EastWest),
+    }
+}
+
+fn read_signal(value: i32) -> anyhow::Result<Signal> {
+    Ok(Signal::try_from(wire::Signal::try_from(value)?)?)
+}
+
+fn read_card(card: cards_wire::ItalianCard) -> anyhow::Result<TressetteCard> {
+    Ok(ItalianCard::try_from(card)?.into())
+}
+
+fn read_cards(cards: Vec<cards_wire::ItalianCard>) -> anyhow::Result<Vec<TressetteCard>> {
+    cards.into_iter().map(read_card).collect()
+}
+
+fn read_per_seat(counts: wire::PerSeat) -> anyhow::Result<PerSeat<usize>> {
+    Ok(PerSeat {
+        north: counts.north.try_into()?,
+        east: counts.east.try_into()?,
+        south: counts.south.try_into()?,
+        west: counts.west.try_into()?,
+    })
+}
+
+fn read_per_team<T: TryFrom<u32, Error = TryFromIntError>>(
+    counts: wire::PerTeam,
+) -> anyhow::Result<PerTeam<T>> {
+    Ok(PerTeam {
+        north_south: counts.north_south.try_into()?,
+        east_west: counts.east_west.try_into()?,
+    })
+}
+
+fn read_declared(
+    declared: wire::DeclarationsPerSeat,
+) -> anyhow::Result<PerSeat<Vec<DeclarationSeen>>> {
+    let seen = |declarations: Vec<wire::DeclarationSeen>| {
+        declarations
+            .into_iter()
+            .map(read_seen)
+            .collect::<anyhow::Result<Vec<_>>>()
+    };
+    Ok(PerSeat {
+        north: seen(declared.north)?,
+        east: seen(declared.east)?,
+        south: seen(declared.south)?,
+        west: seen(declared.west)?,
+    })
+}
+
+fn read_seen(seen: wire::DeclarationSeen) -> anyhow::Result<DeclarationSeen> {
+    Ok(
+        match seen.kind.context("the declaration seen has no kind")? {
+            wire::declaration_seen::Kind::Exact(declaration) => {
+                DeclarationSeen::Exact(declaration.try_into()?)
+            }
+            wire::declaration_seen::Kind::Hidden(hidden) => DeclarationSeen::Hidden {
+                points: hidden.points.try_into()?,
+            },
+        },
+    )
+}
+
+/// Anyone looking at a game: one of the seats, or a spectator.
+fn viewer() -> impl Strategy<Value = Viewer<Seat>> {
+    prop_oneof![
+        seat_strategy().prop_map(Viewer::Seat),
+        Just(Viewer::Spectator)
+    ]
+}
+
+proptest! {
+    #[test]
+    fn views_survive_the_protocol(session in played_session_strategy(), viewer in viewer()) {
+        let view = match viewer {
+            Viewer::Seat(seat) => session.observe(seat),
+            Viewer::Spectator => session.spectate(),
+        };
+        let expected = expected(&view);
+        let read = wire::View::try_from(view)
+            .and_then(read_view)
+            .map_err(|error| TestCaseError::fail(format!("{error:#}")))?;
+
+        prop_assert_eq!(read.status, expected.status);
+        prop_assert_eq!(read.hand, expected.hand);
+        prop_assert_eq!(read.hand_sizes, expected.hand_sizes);
+        prop_assert_eq!(read.trick, expected.trick);
+        prop_assert_eq!(read.last_trick, expected.last_trick);
+        prop_assert_eq!(read.tricks_taken, expected.tricks_taken);
+        prop_assert_eq!(read.score, expected.score);
+        prop_assert_eq!(read.dealer, expected.dealer);
+        prop_assert_eq!(read.legal_cards, expected.legal_cards);
+        prop_assert_eq!(read.declarable, expected.declarable);
+        prop_assert_eq!(read.leads, expected.leads);
+        prop_assert_eq!(read.declared, expected.declared);
     }
 }

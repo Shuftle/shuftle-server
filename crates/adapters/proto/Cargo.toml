@@ -12,6 +12,7 @@ publish.workspace = true
 client = []
 
 [dependencies]
+anyhow.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 semver.workspace = true

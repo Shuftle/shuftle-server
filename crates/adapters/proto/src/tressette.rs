@@ -1,10 +1,15 @@
 //! Conversions between tressette's protocol messages and shuftlib's types.
 
+use anyhow::Context;
 use shuftlib::{
     cards::italian::ItalianCard,
+    engine::{Observation, Status},
     tressette::{
-        Action, Config, Deal, HAND_SIZE, PerSeat, Seat, TressetteCard,
-        declaration::{DeclarableRank, Declaration, Declarations, Visibility, Window},
+        Action, CompletedTrick, Config, Deal, HAND_SIZE, Outcome, PerSeat, PerTeam, Seat, Team,
+        TressetteCard, Trick, View,
+        declaration::{
+            DeclarableRank, Declaration, DeclarationSeen, Declarations, Visibility, Window,
+        },
         signal::{Signal, Signals},
     },
 };
@@ -344,5 +349,169 @@ impl TryFrom<wire::DeclarableRank> for DeclarableRank {
             wire::DeclarableRank::Two => Ok(Self::Two),
             wire::DeclarableRank::Ace => Ok(Self::Ace),
         }
+    }
+}
+
+impl TryFrom<View> for wire::View {
+    type Error = anyhow::Error;
+
+    fn try_from(view: View) -> Result<Self, Self::Error> {
+        let hand_size = |seat: Seat| {
+            let size = view.hand_sizes()[seat];
+            u32::try_from(size).with_context(|| {
+                format!(
+                    "{seat}'s hand size {size} should fit a u32, as a hand holds at most \
+                     {HAND_SIZE} cards. This is a bug."
+                )
+            })
+        };
+        let tricks_taken = |team: Team| {
+            let tricks = view.tricks_taken()[team];
+            u32::try_from(tricks).with_context(|| {
+                format!(
+                    "{team}'s {tricks} tricks taken should fit a u32, as a hand has at most \
+                     {HAND_SIZE} tricks. This is a bug."
+                )
+            })
+        };
+        let declared = |seat: Seat| {
+            view.declared()[seat]
+                .iter()
+                .map(|&seen| seen.into())
+                .collect()
+        };
+        Ok(Self {
+            status: Some(view.status().into()),
+            hand: wire_cards(view.hand().iter().copied()),
+            hand_sizes: Some(wire::PerSeat {
+                north: hand_size(Seat::North)?,
+                east: hand_size(Seat::East)?,
+                south: hand_size(Seat::South)?,
+                west: hand_size(Seat::West)?,
+            }),
+            trick: view.trick().map(Into::into),
+            last_trick: view.last_trick().map(Into::into),
+            tricks_taken: Some(wire::PerTeam {
+                north_south: tricks_taken(Team::NorthSouth)?,
+                east_west: tricks_taken(Team::EastWest)?,
+            }),
+            score: Some(points(view.score())),
+            dealer: view.dealer().map(|seat| wire::Seat::from(seat).into()),
+            legal_cards: wire_cards(view.legal_cards()),
+            declarable: view
+                .declarable()
+                .iter()
+                .map(|&declaration| declaration.into())
+                .collect(),
+            leads: view
+                .leads()
+                .iter()
+                .map(|&(card, signal)| wire::LeadOption {
+                    card: Some(ItalianCard::from(card).into()),
+                    signal: wire::Signal::from(signal).into(),
+                })
+                .collect(),
+            declared: Some(wire::DeclarationsPerSeat {
+                north: declared(Seat::North),
+                east: declared(Seat::East),
+                south: declared(Seat::South),
+                west: declared(Seat::West),
+            }),
+        })
+    }
+}
+
+/// `cards` as the protocol's cards.
+fn wire_cards(cards: impl IntoIterator<Item = TressetteCard>) -> Vec<cards_wire::ItalianCard> {
+    cards
+        .into_iter()
+        .map(|card| ItalianCard::from(card).into())
+        .collect()
+}
+
+/// Points per team as the protocol carries them.
+fn points(points: PerTeam<u8>) -> wire::PerTeam {
+    wire::PerTeam {
+        north_south: points.north_south.into(),
+        east_west: points.east_west.into(),
+    }
+}
+
+impl From<Status<Seat, Outcome>> for wire::Status {
+    fn from(status: Status<Seat, Outcome>) -> Self {
+        let kind = match status {
+            Status::Chance => wire::status::Kind::AwaitingDeal(wire::AwaitingDeal {}),
+            Status::ToAct(seats) => wire::status::Kind::ToAct(wire::ToAct {
+                seats: seats
+                    .as_slice()
+                    .iter()
+                    .map(|&seat| wire::Seat::from(seat).into())
+                    .collect(),
+            }),
+            Status::Over(outcome) => wire::status::Kind::Over(wire::Over {
+                outcome: Some(outcome.into()),
+            }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl From<Outcome> for wire::Outcome {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            winner: wire::Team::from(outcome.winner).into(),
+            score: Some(points(outcome.score)),
+            forfeited: outcome.forfeited.map(|seat| wire::Seat::from(seat).into()),
+        }
+    }
+}
+
+impl From<Team> for wire::Team {
+    fn from(team: Team) -> Self {
+        match team {
+            Team::NorthSouth => Self::NorthSouth,
+            Team::EastWest => Self::EastWest,
+        }
+    }
+}
+
+impl From<&Trick> for wire::Trick {
+    fn from(trick: &Trick) -> Self {
+        Self {
+            leader: wire::Seat::from(trick.leader()).into(),
+            cards: wire_cards(trick.plays().map(|(_, card)| card)),
+            signal: trick
+                .signal()
+                .map(|signal| wire::Signal::from(signal).into()),
+        }
+    }
+}
+
+impl From<&CompletedTrick> for wire::CompletedTrick {
+    fn from(trick: &CompletedTrick) -> Self {
+        Self {
+            leader: wire::Seat::from(trick.leader()).into(),
+            cards: wire_cards(trick.cards()),
+            taker: wire::Seat::from(trick.taker()).into(),
+            signal: trick
+                .signal()
+                .map(|signal| wire::Signal::from(signal).into()),
+        }
+    }
+}
+
+impl From<DeclarationSeen> for wire::DeclarationSeen {
+    fn from(seen: DeclarationSeen) -> Self {
+        let kind = match seen {
+            DeclarationSeen::Exact(declaration) => {
+                wire::declaration_seen::Kind::Exact(declaration.into())
+            }
+            DeclarationSeen::Hidden { points } => {
+                wire::declaration_seen::Kind::Hidden(wire::HiddenDeclaration {
+                    points: points.into(),
+                })
+            }
+        };
+        Self { kind: Some(kind) }
     }
 }
