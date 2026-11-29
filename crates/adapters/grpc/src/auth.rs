@@ -93,7 +93,7 @@ where
         self.inner.poll_ready(context)
     }
 
-    fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut request: Request<ReqBody>) -> Self::Future {
         // The ready inner service handles this call; a fresh clone waits for the next one.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
@@ -104,7 +104,10 @@ where
                 return inner.call(request).await;
             }
             match authenticate(&keys, &validation, request.headers()).await {
-                Ok(_player) => inner.call(request).await,
+                Ok(player) => {
+                    request.extensions_mut().insert(player);
+                    inner.call(request).await
+                }
                 Err(refusal) => Ok(refusal.into_status().into_http()),
             }
         })

@@ -15,8 +15,13 @@ client = []
 prost.workspace = true
 prost-types.workspace = true
 semver.workspace = true
+shuftlib.workspace = true
+thiserror.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [build-dependencies]
 prost.workspace = true

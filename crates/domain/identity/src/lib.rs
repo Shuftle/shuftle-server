@@ -1,6 +1,6 @@
 //! Players: who is calling.
 
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use uuid::Uuid;
 
@@ -14,5 +14,11 @@ impl FromStr for PlayerId {
     /// Reads the player id `text`, a UUID.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Uuid::parse_str(text).map(Self)
+    }
+}
+
+impl fmt::Display for PlayerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
     }
 }
