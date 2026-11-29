@@ -108,7 +108,7 @@ struct TestConfig {
     valkey: Valkey,
 }
 
-/// Connects to the test Valkey named in [`TEST_CONFIG`].
+/// Connects to the test Valkey named in `config/test.toml`.
 ///
 /// # Errors
 ///
