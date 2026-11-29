@@ -5,10 +5,13 @@ use proptest::{
     sample::{select, subsequence},
 };
 use proto::shuftle::tressette::v1alpha1 as wire;
-use shuftlib::tressette::{
-    Config,
-    declaration::{Declarations, Visibility, Window},
-    signal::{Signal, Signals},
+use shuftlib::{
+    cards::deck::Deck,
+    tressette::{
+        Config, Deal, PerSeat, Seat, TressetteCard,
+        declaration::{Declarations, Visibility, Window},
+        signal::{Signal, Signals},
+    },
 };
 
 /// Any rules a tressette game can be played with.
@@ -72,5 +75,34 @@ proptest! {
         config.signals.extend([value, value]);
 
         prop_assert!(Config::try_from(config).is_err(), "{signal} listed twice was accepted");
+    }
+}
+
+/// Any deal: a dealer and the whole deck shuffled into four hands.
+fn deal() -> impl Strategy<Value = Deal> {
+    let deck: Vec<TressetteCard> = Deck::italian()
+        .into_iter()
+        .map(TressetteCard::from)
+        .collect();
+    let hand_size = deck.len() / Seat::ALL.len();
+    (select(Seat::ALL.to_vec()), Just(deck).prop_shuffle()).prop_filter_map(
+        "the whole deck makes a deal",
+        move |(dealer, deck)| {
+            let mut hands = deck.chunks(hand_size).map(<[TressetteCard]>::to_vec);
+            Deal::new(
+                dealer,
+                PerSeat::from_fn(|_| hands.next().unwrap_or_default()),
+            )
+            .ok()
+        },
+    )
+}
+
+proptest! {
+    #[test]
+    fn deals_survive_the_protocol(deal in deal()) {
+        let read = Deal::try_from(wire::Deal::from(deal.clone()));
+
+        prop_assert_eq!(read.ok(), Some(deal));
     }
 }

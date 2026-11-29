@@ -1,9 +1,12 @@
 //! Conversions between tressette's protocol messages and shuftlib's types.
 
-use shuftlib::tressette::{
-    Config,
-    declaration::{Declarations, Visibility, Window},
-    signal::{Signal, Signals},
+use shuftlib::{
+    cards::italian::ItalianCard,
+    tressette::{
+        Config, Deal, PerSeat, Seat, TressetteCard,
+        declaration::{Declarations, Visibility, Window},
+        signal::{Signal, Signals},
+    },
 };
 
 use crate::{Invalid, shuftle::tressette::v1alpha1 as wire};
@@ -138,6 +141,76 @@ impl TryFrom<wire::Signal> for Signal {
             wire::Signal::Striscio => Ok(Self::Striscio),
             wire::Signal::Busso => Ok(Self::Busso),
             wire::Signal::Ribusso => Ok(Self::Ribusso),
+        }
+    }
+}
+
+impl From<Deal> for wire::Deal {
+    fn from(deal: Deal) -> Self {
+        let hand = |seat| wire::Hand {
+            cards: deal.hands()[seat]
+                .iter()
+                .map(|card| ItalianCard::into(**card))
+                .collect(),
+        };
+        Self {
+            dealer: wire::Seat::from(deal.dealer()).into(),
+            north: Some(hand(Seat::North)),
+            east: Some(hand(Seat::East)),
+            south: Some(hand(Seat::South)),
+            west: Some(hand(Seat::West)),
+        }
+    }
+}
+
+impl TryFrom<wire::Deal> for Deal {
+    type Error = Invalid;
+
+    fn try_from(deal: wire::Deal) -> Result<Self, Self::Error> {
+        let dealer = Seat::try_from(
+            wire::Seat::try_from(deal.dealer)
+                .map_err(|_| Invalid(format!("{} is not a seat", deal.dealer)))?,
+        )?;
+        let hands = PerSeat {
+            north: cards(deal.north)?,
+            east: cards(deal.east)?,
+            south: cards(deal.south)?,
+            west: cards(deal.west)?,
+        };
+        Self::new(dealer, hands).map_err(|incomplete| Invalid(incomplete.to_string()))
+    }
+}
+
+/// Reads a hand's cards; a missing hand holds none.
+fn cards(hand: Option<wire::Hand>) -> Result<Vec<TressetteCard>, Invalid> {
+    hand.unwrap_or_default()
+        .cards
+        .into_iter()
+        .map(|card| ItalianCard::try_from(card).map(TressetteCard::from))
+        .collect()
+}
+
+impl From<Seat> for wire::Seat {
+    fn from(seat: Seat) -> Self {
+        match seat {
+            Seat::North => Self::North,
+            Seat::East => Self::East,
+            Seat::South => Self::South,
+            Seat::West => Self::West,
+        }
+    }
+}
+
+impl TryFrom<wire::Seat> for Seat {
+    type Error = Invalid;
+
+    fn try_from(seat: wire::Seat) -> Result<Self, Self::Error> {
+        match seat {
+            wire::Seat::Unspecified => Err(Invalid("the seat is unspecified".to_owned())),
+            wire::Seat::North => Ok(Self::North),
+            wire::Seat::East => Ok(Self::East),
+            wire::Seat::South => Ok(Self::South),
+            wire::Seat::West => Ok(Self::West),
         }
     }
 }
