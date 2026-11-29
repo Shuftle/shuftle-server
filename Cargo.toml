@@ -65,7 +65,7 @@ url = { version = "2", features = ["serde"] }
 shuftlib = "0.7"
 
 # Live state.
-redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1", features = ["tokio-comp", "connection-manager", "streams"] }
 
 # Domain identifiers.
 uuid = { version = "1", features = ["v4"] }

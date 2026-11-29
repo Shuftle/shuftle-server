@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use identity::PlayerId;
-use shuftlib::engine::Game;
+use shuftlib::engine::{ChanceError, Game, ReplayErrorOf, Session, StepOf};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -68,16 +68,6 @@ impl<G: Game> NewTable<G> {
             seats: players,
         })
     }
-
-    /// The rules of the game.
-    pub fn config(&self) -> &G::Config {
-        &self.config
-    }
-
-    /// Who sits in each seat.
-    pub fn seats(&self) -> &[(G::Seat, PlayerId)] {
-        &self.seats
-    }
 }
 
 /// Players do not fill every seat of a game exactly once: the reason says how.
@@ -88,15 +78,59 @@ pub struct SeatingError(String);
 /// A table in play.
 pub struct Table<G: Game> {
     seats: Vec<(G::Seat, PlayerId)>,
-}
-
-impl<G: Game> From<NewTable<G>> for Table<G> {
-    fn from(table: NewTable<G>) -> Self {
-        Self { seats: table.seats }
-    }
+    session: Session<G>,
 }
 
 impl<G: Game> Table<G> {
+    /// Starts the game at `table` with `chance`, its first chance outcome, such as the first deal.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the new game does not accept `chance`.
+    pub fn start(table: NewTable<G>, chance: G::Chance) -> Result<Self, ChanceError<G::Error>> {
+        let mut session = Session::new(table.config);
+        session.resolve_chance_with(chance)?;
+        Ok(Self {
+            seats: table.seats,
+            session,
+        })
+    }
+
+    /// The game at `table` after `steps`, the steps taken since it was created.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a step cannot be applied.
+    pub fn replay(
+        table: NewTable<G>,
+        steps: impl IntoIterator<Item = StepOf<G>>,
+    ) -> Result<Self, ReplayErrorOf<G>> {
+        Ok(Self {
+            seats: table.seats,
+            session: Session::replay(table.config, steps)?,
+        })
+    }
+
+    /// The rules of the game.
+    pub fn config(&self) -> &G::Config {
+        self.session.config()
+    }
+
+    /// Who sits in each seat.
+    pub fn seats(&self) -> &[(G::Seat, PlayerId)] {
+        &self.seats
+    }
+
+    /// Every step taken since the table was created, hidden information included.
+    pub fn log(&self) -> &[StepOf<G>] {
+        self.session.log()
+    }
+
+    /// What `seat` may see of the game.
+    pub fn observe(&self, seat: G::Seat) -> G::Observation {
+        self.session.observe(seat)
+    }
+
     /// The seat `player` holds.
     ///
     /// # Errors
