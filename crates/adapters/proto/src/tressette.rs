@@ -3,10 +3,10 @@
 use anyhow::Context;
 use shuftlib::{
     cards::italian::ItalianCard,
-    engine::{Observation, Status},
+    engine::{Observation, Status, Step, StepOf},
     tressette::{
         Action, CompletedTrick, Config, Deal, HAND_SIZE, Outcome, PerSeat, PerTeam, Seat, Team,
-        TressetteCard, Trick, View,
+        Tressette, TressetteCard, Trick, View,
         declaration::{
             DeclarableRank, Declaration, DeclarationSeen, Declarations, Visibility, Window,
         },
@@ -174,10 +174,7 @@ impl TryFrom<wire::Deal> for Deal {
     type Error = Invalid;
 
     fn try_from(deal: wire::Deal) -> Result<Self, Self::Error> {
-        let dealer = Seat::try_from(
-            wire::Seat::try_from(deal.dealer)
-                .map_err(|_| Invalid(format!("{} is not a seat", deal.dealer)))?,
-        )?;
+        let dealer = seat(deal.dealer)?;
         let hands = PerSeat {
             north: cards(Seat::North, deal.north)?,
             east: cards(Seat::East, deal.east)?,
@@ -200,6 +197,43 @@ fn cards(seat: Seat, hand: Option<wire::Hand>) -> Result<[TressetteCard; HAND_SI
     cards
         .try_into()
         .map_err(|_| Invalid(format!("{seat} is dealt {held} cards, not {HAND_SIZE}")))
+}
+
+impl From<StepOf<Tressette>> for wire::Step {
+    fn from(step: StepOf<Tressette>) -> Self {
+        let kind = match step {
+            Step::Chance(deal) => wire::step::Kind::Deal(deal.into()),
+            Step::Act { seat, action } => wire::step::Kind::Act(wire::Act {
+                seat: wire::Seat::from(seat).into(),
+                action: Some(action.into()),
+            }),
+            Step::Forfeit { seat } => wire::step::Kind::Forfeit(wire::Forfeit {
+                seat: wire::Seat::from(seat).into(),
+            }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl TryFrom<wire::Step> for StepOf<Tressette> {
+    type Error = Invalid;
+
+    fn try_from(step: wire::Step) -> Result<Self, Self::Error> {
+        match step.kind {
+            None => Err(Invalid("the step has no kind".to_owned())),
+            Some(wire::step::Kind::Deal(deal)) => Ok(Self::Chance(deal.try_into()?)),
+            Some(wire::step::Kind::Act(act)) => Ok(Self::Act {
+                seat: seat(act.seat)?,
+                action: act
+                    .action
+                    .ok_or_else(|| Invalid("the act step has no action".to_owned()))?
+                    .try_into()?,
+            }),
+            Some(wire::step::Kind::Forfeit(forfeit)) => Ok(Self::Forfeit {
+                seat: seat(forfeit.seat)?,
+            }),
+        }
+    }
 }
 
 impl From<Seat> for wire::Seat {
@@ -270,6 +304,13 @@ impl TryFrom<wire::Action> for Action {
 fn card(card: Option<cards_wire::ItalianCard>, kind: &str) -> Result<TressetteCard, Invalid> {
     let card = card.ok_or_else(|| Invalid(format!("the {kind} action has no card")))?;
     Ok(ItalianCard::try_from(card)?.into())
+}
+
+/// Reads a protocol seat.
+fn seat(value: i32) -> Result<Seat, Invalid> {
+    Seat::try_from(
+        wire::Seat::try_from(value).map_err(|_| Invalid(format!("{value} is not a seat")))?,
+    )
 }
 
 /// Reads a protocol signal.
