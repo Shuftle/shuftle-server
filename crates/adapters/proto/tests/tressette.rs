@@ -3,8 +3,8 @@
 use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proto::shuftle::tressette::v1alpha1 as wire;
 use shuftlib::{
-    testing::{config_strategy, deal_strategy, signal_strategy},
-    tressette::{Config, Deal},
+    testing::{action_strategy, config_strategy, deal_strategy, signal_strategy},
+    tressette::{Action, Config, Deal},
 };
 
 proptest! {
@@ -66,5 +66,14 @@ proptest! {
         let read = Deal::try_from(wire::Deal::from(deal.clone()));
 
         prop_assert_eq!(read.ok(), Some(deal));
+    }
+}
+
+proptest! {
+    #[test]
+    fn actions_survive_the_protocol(action in action_strategy()) {
+        let read = Action::try_from(wire::Action::from(action));
+
+        prop_assert_eq!(read.ok(), Some(action));
     }
 }

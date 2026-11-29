@@ -3,13 +3,17 @@
 use shuftlib::{
     cards::italian::ItalianCard,
     tressette::{
-        Config, Deal, HAND_SIZE, PerSeat, Seat, TressetteCard,
-        declaration::{Declarations, Visibility, Window},
+        Action, Config, Deal, HAND_SIZE, PerSeat, Seat, TressetteCard,
+        declaration::{DeclarableRank, Declaration, Declarations, Visibility, Window},
         signal::{Signal, Signals},
     },
 };
 
-use crate::{Invalid, shuftle::tressette::v1alpha1 as wire};
+use crate::{
+    Invalid,
+    cards::suit,
+    shuftle::{cards::v1alpha1 as cards_wire, tressette::v1alpha1 as wire},
+};
 
 impl From<Config> for wire::Config {
     fn from(config: Config) -> Self {
@@ -37,10 +41,7 @@ impl TryFrom<wire::Config> for Config {
             .ok_or_else(|| Invalid("the tressette config has no declarations".to_owned()))?;
         let mut signals = Vec::with_capacity(config.signals.len());
         for value in config.signals {
-            let signal = Signal::try_from(
-                wire::Signal::try_from(value)
-                    .map_err(|_| Invalid(format!("{value} is not a signal")))?,
-            )?;
+            let signal = signal(value)?;
             if signals.contains(&signal) {
                 return Err(Invalid(format!("the signal {signal} is listed twice")));
             }
@@ -217,6 +218,131 @@ impl TryFrom<wire::Seat> for Seat {
             wire::Seat::East => Ok(Self::East),
             wire::Seat::South => Ok(Self::South),
             wire::Seat::West => Ok(Self::West),
+        }
+    }
+}
+
+impl From<Action> for wire::Action {
+    fn from(action: Action) -> Self {
+        let kind = match action {
+            Action::Play(card) => wire::action::Kind::Play(wire::Play {
+                card: Some(ItalianCard::from(card).into()),
+            }),
+            Action::Declare(declaration) => wire::action::Kind::Declare(wire::Declare {
+                declaration: Some(declaration.into()),
+            }),
+            Action::Lead { card, signal } => wire::action::Kind::Lead(wire::Lead {
+                card: Some(ItalianCard::from(card).into()),
+                signal: wire::Signal::from(signal).into(),
+            }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl TryFrom<wire::Action> for Action {
+    type Error = Invalid;
+
+    fn try_from(action: wire::Action) -> Result<Self, Self::Error> {
+        match action.kind {
+            None => Err(Invalid("the action has no kind".to_owned())),
+            Some(wire::action::Kind::Play(play)) => Ok(Self::Play(card(play.card, "play")?)),
+            Some(wire::action::Kind::Declare(declare)) => Ok(Self::Declare(
+                declare
+                    .declaration
+                    .ok_or_else(|| Invalid("the declare action has no declaration".to_owned()))?
+                    .try_into()?,
+            )),
+            Some(wire::action::Kind::Lead(lead)) => Ok(Self::Lead {
+                card: card(lead.card, "lead")?,
+                signal: signal(lead.signal)?,
+            }),
+        }
+    }
+}
+
+/// Reads the card of a `kind` action.
+fn card(card: Option<cards_wire::ItalianCard>, kind: &str) -> Result<TressetteCard, Invalid> {
+    let card = card.ok_or_else(|| Invalid(format!("the {kind} action has no card")))?;
+    Ok(ItalianCard::try_from(card)?.into())
+}
+
+/// Reads a protocol signal.
+fn signal(value: i32) -> Result<Signal, Invalid> {
+    Signal::try_from(
+        wire::Signal::try_from(value).map_err(|_| Invalid(format!("{value} is not a signal")))?,
+    )
+}
+
+impl From<Declaration> for wire::Declaration {
+    fn from(declaration: Declaration) -> Self {
+        let kind = match declaration {
+            Declaration::Napoli(suit) => wire::declaration::Kind::Napoli(wire::Napoli {
+                suit: cards_wire::ItalianSuit::from(suit).into(),
+            }),
+            Declaration::ThreeOfAKind { rank, missing } => {
+                wire::declaration::Kind::ThreeOfAKind(wire::ThreeOfAKind {
+                    rank: wire::DeclarableRank::from(rank).into(),
+                    missing: cards_wire::ItalianSuit::from(missing).into(),
+                })
+            }
+            Declaration::FourOfAKind(rank) => {
+                wire::declaration::Kind::FourOfAKind(wire::FourOfAKind {
+                    rank: wire::DeclarableRank::from(rank).into(),
+                })
+            }
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl TryFrom<wire::Declaration> for Declaration {
+    type Error = Invalid;
+
+    fn try_from(declaration: wire::Declaration) -> Result<Self, Self::Error> {
+        match declaration.kind {
+            None => Err(Invalid("the declaration has no kind".to_owned())),
+            Some(wire::declaration::Kind::Napoli(napoli)) => Ok(Self::Napoli(suit(napoli.suit)?)),
+            Some(wire::declaration::Kind::ThreeOfAKind(three)) => Ok(Self::ThreeOfAKind {
+                rank: declarable_rank(three.rank)?,
+                missing: suit(three.missing)?,
+            }),
+            Some(wire::declaration::Kind::FourOfAKind(four)) => {
+                Ok(Self::FourOfAKind(declarable_rank(four.rank)?))
+            }
+        }
+    }
+}
+
+/// Reads a protocol declarable rank.
+fn declarable_rank(value: i32) -> Result<DeclarableRank, Invalid> {
+    DeclarableRank::try_from(
+        wire::DeclarableRank::try_from(value)
+            .map_err(|_| Invalid(format!("{value} is not a declarable rank")))?,
+    )
+}
+
+impl From<DeclarableRank> for wire::DeclarableRank {
+    fn from(rank: DeclarableRank) -> Self {
+        match rank {
+            DeclarableRank::Three => Self::Three,
+            DeclarableRank::Two => Self::Two,
+            DeclarableRank::Ace => Self::Ace,
+        }
+    }
+}
+
+impl TryFrom<wire::DeclarableRank> for DeclarableRank {
+    type Error = Invalid;
+
+    fn try_from(rank: wire::DeclarableRank) -> Result<Self, Self::Error> {
+        match rank {
+            wire::DeclarableRank::Unspecified => {
+                Err(Invalid("the declarable rank is unspecified".to_owned()))
+            }
+            wire::DeclarableRank::Three => Ok(Self::Three),
+            wire::DeclarableRank::Two => Ok(Self::Two),
+            wire::DeclarableRank::Ace => Ok(Self::Ace),
         }
     }
 }

@@ -17,10 +17,7 @@ impl TryFrom<wire::ItalianCard> for ItalianCard {
     type Error = Invalid;
 
     fn try_from(card: wire::ItalianCard) -> Result<Self, Self::Error> {
-        let suit = Suit::try_from(
-            wire::ItalianSuit::try_from(card.suit)
-                .map_err(|_| Invalid(format!("{} is not a suit", card.suit)))?,
-        )?;
+        let suit = suit(card.suit)?;
         let rank = ItalianRank::try_from(
             wire::ItalianRank::try_from(card.rank)
                 .map_err(|_| Invalid(format!("{} is not a rank", card.rank)))?,
@@ -89,4 +86,12 @@ impl TryFrom<wire::ItalianRank> for ItalianRank {
             wire::ItalianRank::King => Ok(Self::King),
         }
     }
+}
+
+/// Reads a protocol suit.
+pub(crate) fn suit(value: i32) -> Result<Suit, Invalid> {
+    Suit::try_from(
+        wire::ItalianSuit::try_from(value)
+            .map_err(|_| Invalid(format!("{value} is not a suit")))?,
+    )
 }
