@@ -5,11 +5,17 @@ use std::collections::HashMap;
 use anyhow::{Context, bail};
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
-use redis::{Client, aio::ConnectionManager};
-use shuftlib::tressette::{self, Seat, Tressette};
+use redis::{Client, aio::ConnectionManager, streams::StreamRangeReply};
+use shuftlib::{
+    engine::StepOf,
+    tressette::{self, Seat, Tressette},
+};
 use tables::{NewTable, Table, TableId};
 use thiserror::Error;
 use url::Url;
+
+/// The field of a stream entry holding the encoded step.
+const STEP_FIELD: &str = "step";
 
 /// A connection to Valkey, shared by every call and reconnecting on its own.
 #[derive(Clone)]
@@ -36,15 +42,22 @@ impl Store {
     /// # Errors
     ///
     /// Returns the error that kept Valkey from storing the table.
-    pub async fn create_table(&self, table: AnyNewTable) -> anyhow::Result<TableId> {
+    pub async fn create_table(&self, table: AnyTable) -> anyhow::Result<TableId> {
         let id = TableId::random();
-        let (game, seats) = match &table {
-            AnyNewTable::Tressette(table) => (
+        let (game, seats, steps) = match &table {
+            AnyTable::Tressette(table) => (
                 Game::Tressette((*table.config()).into()),
                 table
                     .seats()
                     .iter()
                     .map(|&(seat, player)| (player.to_string(), tressette_seat_name(seat)))
+                    .collect::<Vec<_>>(),
+                table
+                    .log()
+                    .iter()
+                    .map(|step| wire::StepRecord {
+                        game: Some(wire::step_record::Game::Tressette(step.clone().into())),
+                    })
                     .collect::<Vec<_>>(),
             ),
         };
@@ -52,14 +65,22 @@ impl Store {
             game: Some(game),
             time_control: None,
         };
-        let mut connection = self.connection.clone();
-        redis::pipe()
-            .atomic()
+        let mut pipe = redis::pipe();
+        pipe.atomic()
             .set(config_key(id), config.encode_to_vec())
             .ignore()
             .hset_multiple(seats_key(id), &seats)
-            .ignore()
-            .query_async::<()>(&mut connection)
+            .ignore();
+        for (index, step) in steps.iter().enumerate() {
+            pipe.xadd(
+                steps_key(id),
+                format!("{}-0", index + 1),
+                &[(STEP_FIELD, step.encode_to_vec())],
+            )
+            .ignore();
+        }
+        let mut connection = self.connection.clone();
+        pipe.query_async::<()>(&mut connection)
             .await
             .with_context(|| format!("storing table {id}"))?;
         Ok(id)
@@ -73,16 +94,18 @@ impl Store {
     /// Valkey fails or holds a table the server cannot read.
     pub async fn load_table(&self, id: TableId) -> Result<AnyTable, LoadError> {
         let mut connection = self.connection.clone();
-        let (config, seats): (Option<Vec<u8>>, HashMap<String, String>) = redis::pipe()
-            .atomic()
-            .get(config_key(id))
-            .hgetall(seats_key(id))
-            .query_async(&mut connection)
-            .await
-            .with_context(|| format!("loading table {id}"))
-            .map_err(LoadError::Internal)?;
+        let (config, seats, steps): (Option<Vec<u8>>, HashMap<String, String>, StreamRangeReply) =
+            redis::pipe()
+                .atomic()
+                .get(config_key(id))
+                .hgetall(seats_key(id))
+                .xrange_all(steps_key(id))
+                .query_async(&mut connection)
+                .await
+                .with_context(|| format!("loading table {id}"))
+                .map_err(LoadError::Internal)?;
         let config = config.ok_or(LoadError::NotFound)?;
-        read_table(&config, seats)
+        read_table(&config, seats, &steps)
             .with_context(|| format!("reading table {id}"))
             .map_err(LoadError::Internal)
     }
@@ -98,24 +121,71 @@ fn seats_key(id: TableId) -> String {
     format!("table:{id}:seats")
 }
 
-/// The table stored as the encoded `config` and `seats`, by player.
-fn read_table(config: &[u8], seats: HashMap<String, String>) -> anyhow::Result<AnyTable> {
-    let config = wire::Config::decode(config).context("decoding the config")?;
-    match config.game.context("the config names no game")? {
+/// The key of the stream holding the steps of the table `id`, each entry's ID being its step
+/// number.
+fn steps_key(id: TableId) -> String {
+    format!("table:{id}:steps")
+}
+
+/// The table stored as the encoded `config`, `seats` by player, and `steps`.
+fn read_table(
+    config: &[u8],
+    seats: HashMap<String, String>,
+    steps: &StreamRangeReply,
+) -> anyhow::Result<AnyTable> {
+    let config = wire::Config::decode(config)
+        .context("the stored config should decode, as the server wrote it. This is a bug.")?;
+    let records = steps
+        .ids
+        .iter()
+        .map(|entry| {
+            let step = entry.get::<Vec<u8>>(STEP_FIELD).with_context(|| {
+                format!(
+                    "the stored entry {} should hold an encoded step. This is a bug.",
+                    entry.id
+                )
+            })?;
+            wire::StepRecord::decode(step.as_slice()).with_context(|| {
+                format!(
+                    "the stored step {} should decode, as the server wrote it. This is a bug.",
+                    entry.id
+                )
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    match config
+        .game
+        .context("the stored config should name a game. This is a bug.")?
+    {
         Game::Tressette(config) => {
-            let config =
-                tressette::Config::try_from(config).context("reading the tressette config")?;
+            let config = tressette::Config::try_from(config)
+                .context("the stored tressette config should be valid. This is a bug.")?;
             let players = seats
                 .into_iter()
                 .map(|(player, seat)| {
-                    let player = player
-                        .parse()
-                        .with_context(|| format!("{player:?} is not a player id"))?;
+                    let player = player.parse().with_context(|| {
+                        format!(
+                            "the stored player {player:?} should be a player id. This is a bug."
+                        )
+                    })?;
                     Ok((tressette_seat(&seat)?, player))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let table = NewTable::new(config, players).context("seating the players")?;
-            Ok(AnyTable::Tressette(table.into()))
+            let table = NewTable::new(config, players)
+                .context("the stored players should fill every seat once. This is a bug.")?;
+            let steps = records
+                .into_iter()
+                .map(|record| match record.game {
+                    Some(wire::step_record::Game::Tressette(step)) => {
+                        StepOf::<Tressette>::try_from(step)
+                            .context("the stored tressette step should be valid. This is a bug.")
+                    }
+                    None => bail!("the stored step should name a game. This is a bug."),
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let table = Table::replay(table, steps)
+                .context("the stored steps should replay. This is a bug.")?;
+            Ok(AnyTable::Tressette(table))
         }
     }
 }
@@ -137,7 +207,7 @@ fn tressette_seat(name: &str) -> anyhow::Result<Seat> {
         "east" => Ok(Seat::East),
         "south" => Ok(Seat::South),
         "west" => Ok(Seat::West),
-        _ => bail!("{name:?} is not a tressette seat"),
+        _ => bail!("the stored seat {name:?} should be a tressette seat. This is a bug."),
     }
 }
 
@@ -151,12 +221,6 @@ pub enum LoadError {
     /// Valkey failed or holds data the server cannot read.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),
-}
-
-/// A table about to start, in any game the server plays.
-pub enum AnyNewTable {
-    /// A game of tressette.
-    Tressette(NewTable<Tressette>),
 }
 
 /// A table in play, in any game the server plays.

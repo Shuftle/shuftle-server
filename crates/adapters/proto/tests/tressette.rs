@@ -11,13 +11,14 @@ use proptest::{
 use proto::shuftle::{cards::v1alpha1 as cards_wire, tressette::v1alpha1 as wire};
 use shuftlib::{
     cards::italian::ItalianCard,
-    engine::{Observation, Status, Viewer, Waiting},
+    engine::{Observation, Status, StepOf, Viewer, Waiting},
     testing::{
         action_strategy, config_strategy, deal_strategy, played_session_strategy, seat_strategy,
-        signal_strategy,
+        signal_strategy, step_strategy,
     },
     tressette::{
-        Action, Config, Deal, Outcome, PerSeat, PerTeam, Seat, Team, TressetteCard, View,
+        Action, Config, Deal, Outcome, PerSeat, PerTeam, Seat, Team, Tressette, TressetteCard,
+        View,
         declaration::{Declaration, DeclarationSeen},
         signal::Signal,
     },
@@ -91,6 +92,15 @@ proptest! {
         let read = Action::try_from(wire::Action::from(action));
 
         prop_assert_eq!(read.ok(), Some(action));
+    }
+}
+
+proptest! {
+    #[test]
+    fn steps_survive_the_protocol(step in step_strategy()) {
+        let read = StepOf::<Tressette>::try_from(wire::Step::from(step.clone()));
+
+        prop_assert_eq!(read.ok(), Some(step));
     }
 }
 
