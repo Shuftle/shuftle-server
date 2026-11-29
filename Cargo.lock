@@ -2029,10 +2029,11 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shuftlib"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60dc00195dcf9721548240ad6e64ad2a57ffc8379185930fcd0d9396ea239890"
+checksum = "6f58c7d6e97555f96bf61c49cab2451d3da0d4ad14975a5be0a7ee04af35f24a"
 dependencies = [
+ "proptest",
  "rand",
  "thiserror",
 ]

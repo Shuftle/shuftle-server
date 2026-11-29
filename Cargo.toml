@@ -62,7 +62,7 @@ toml = "1"
 url = { version = "2", features = ["serde"] }
 
 # Game rules.
-shuftlib = "0.6"
+shuftlib = "0.7"
 
 # Live state.
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }

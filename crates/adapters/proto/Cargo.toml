@@ -12,6 +12,7 @@ publish.workspace = true
 client = []
 
 [dependencies]
+anyhow.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 semver.workspace = true
@@ -22,6 +23,7 @@ tonic-prost.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+shuftlib = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
 prost.workspace = true
