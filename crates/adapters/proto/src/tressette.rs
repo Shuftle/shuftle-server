@@ -3,7 +3,7 @@
 use shuftlib::{
     cards::italian::ItalianCard,
     tressette::{
-        Config, Deal, PerSeat, Seat, TressetteCard,
+        Config, Deal, HAND_SIZE, PerSeat, Seat, TressetteCard,
         declaration::{Declarations, Visibility, Window},
         signal::{Signal, Signals},
     },
@@ -19,9 +19,9 @@ impl From<Config> for wire::Config {
                 visibility: wire::DeclarationVisibility::from(config.declarations.visibility)
                     .into(),
             }),
-            signals: Signal::ALL
-                .into_iter()
-                .filter(|&signal| config.signals.allows(signal))
+            signals: config
+                .signals
+                .iter()
                 .map(|signal| wire::Signal::from(signal).into())
                 .collect(),
         }
@@ -147,18 +147,19 @@ impl TryFrom<wire::Signal> for Signal {
 
 impl From<Deal> for wire::Deal {
     fn from(deal: Deal) -> Self {
-        let hand = |seat| wire::Hand {
-            cards: deal.hands()[seat]
-                .iter()
-                .map(|card| ItalianCard::into(**card))
+        let (dealer, hands) = deal.into_parts();
+        let hand = |cards: [TressetteCard; HAND_SIZE]| wire::Hand {
+            cards: cards
+                .into_iter()
+                .map(|card| ItalianCard::from(card).into())
                 .collect(),
         };
         Self {
-            dealer: wire::Seat::from(deal.dealer()).into(),
-            north: Some(hand(Seat::North)),
-            east: Some(hand(Seat::East)),
-            south: Some(hand(Seat::South)),
-            west: Some(hand(Seat::West)),
+            dealer: wire::Seat::from(dealer).into(),
+            north: Some(hand(hands.north)),
+            east: Some(hand(hands.east)),
+            south: Some(hand(hands.south)),
+            west: Some(hand(hands.west)),
         }
     }
 }
@@ -172,22 +173,27 @@ impl TryFrom<wire::Deal> for Deal {
                 .map_err(|_| Invalid(format!("{} is not a seat", deal.dealer)))?,
         )?;
         let hands = PerSeat {
-            north: cards(deal.north)?,
-            east: cards(deal.east)?,
-            south: cards(deal.south)?,
-            west: cards(deal.west)?,
+            north: cards(Seat::North, deal.north)?,
+            east: cards(Seat::East, deal.east)?,
+            south: cards(Seat::South, deal.south)?,
+            west: cards(Seat::West, deal.west)?,
         };
-        Self::new(dealer, hands).map_err(|incomplete| Invalid(incomplete.to_string()))
+        Self::new(dealer, hands).map_err(|repeated| Invalid(repeated.to_string()))
     }
 }
 
-/// Reads a hand's cards; a missing hand holds none.
-fn cards(hand: Option<wire::Hand>) -> Result<Vec<TressetteCard>, Invalid> {
-    hand.unwrap_or_default()
+/// Reads the cards dealt to `seat`; a missing hand holds none.
+fn cards(seat: Seat, hand: Option<wire::Hand>) -> Result<[TressetteCard; HAND_SIZE], Invalid> {
+    let cards = hand
+        .unwrap_or_default()
         .cards
         .into_iter()
         .map(|card| ItalianCard::try_from(card).map(TressetteCard::from))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let held = cards.len();
+    cards
+        .try_into()
+        .map_err(|_| Invalid(format!("{seat} is dealt {held} cards, not {HAND_SIZE}")))
 }
 
 impl From<Seat> for wire::Seat {
