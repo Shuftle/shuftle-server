@@ -21,9 +21,12 @@ pkcs8.workspace = true
 proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shuftle-server.workspace = true
+grpc.workspace = true
 tokio.workspace = true
+toml.workspace = true
 url.workspace = true
+uuid.workspace = true
+valkey.workspace = true
 
 [lints]
 workspace = true

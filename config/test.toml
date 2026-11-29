@@ -1,0 +1,4 @@
+# Tests: the services `scripts/db.sh start` runs on this machine.
+
+[valkey]
+url = "redis://127.0.0.1:56379"

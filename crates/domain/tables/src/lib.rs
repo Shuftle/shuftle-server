@@ -1,0 +1,151 @@
+//! Tables: games in progress and who sits at them.
+
+use std::{fmt, str::FromStr};
+
+use identity::PlayerId;
+use shuftlib::engine::{ChanceError, Game, ReplayErrorOf, Session, StepOf};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// A table, identified by a random UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableId(Uuid);
+
+impl TableId {
+    /// A new table id, random so it is unique without coordination.
+    #[must_use]
+    pub fn random() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl FromStr for TableId {
+    type Err = uuid::Error;
+
+    /// Reads the table id `text`, a UUID.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(text).map(Self)
+    }
+}
+
+impl fmt::Display for TableId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// A table about to start: the rules of its game and a player in every seat. Only built by
+/// [`NewTable::new`], so holding one proves the seating is complete.
+pub struct NewTable<G: Game> {
+    config: G::Config,
+    seats: Vec<(G::Seat, PlayerId)>,
+}
+
+impl<G: Game> NewTable<G> {
+    /// A table playing `G` with `config`, seating `players`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why `players` does not fill every seat of the game exactly once.
+    pub fn new(config: G::Config, players: Vec<(G::Seat, PlayerId)>) -> Result<Self, SeatingError> {
+        for &seat in G::new(&config).seats() {
+            match players.iter().filter(|&&(given, _)| given == seat).count() {
+                0 => return Err(SeatingError(format!("seat {seat:?} is missing"))),
+                1 => {}
+                _ => return Err(SeatingError(format!("seat {seat:?} is taken twice"))),
+            }
+        }
+        for (index, &(_, player)) in players.iter().enumerate() {
+            if players[..index]
+                .iter()
+                .any(|&(_, earlier)| earlier == player)
+            {
+                return Err(SeatingError(format!("player {player} holds two seats")));
+            }
+        }
+        Ok(Self {
+            config,
+            seats: players,
+        })
+    }
+}
+
+/// Players do not fill every seat of a game exactly once: the reason says how.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct SeatingError(String);
+
+/// A table in play.
+pub struct Table<G: Game> {
+    seats: Vec<(G::Seat, PlayerId)>,
+    session: Session<G>,
+}
+
+impl<G: Game> Table<G> {
+    /// Starts the game at `table` with `chance`, its first chance outcome, such as the first deal.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the new game does not accept `chance`.
+    pub fn start(table: NewTable<G>, chance: G::Chance) -> Result<Self, ChanceError<G::Error>> {
+        let mut session = Session::new(table.config);
+        session.resolve_chance_with(chance)?;
+        Ok(Self {
+            seats: table.seats,
+            session,
+        })
+    }
+
+    /// The game at `table` after `steps`, the steps taken since it was created.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a step cannot be applied.
+    pub fn replay(
+        table: NewTable<G>,
+        steps: impl IntoIterator<Item = StepOf<G>>,
+    ) -> Result<Self, ReplayErrorOf<G>> {
+        Ok(Self {
+            seats: table.seats,
+            session: Session::replay(table.config, steps)?,
+        })
+    }
+
+    /// The rules of the game.
+    pub fn config(&self) -> &G::Config {
+        self.session.config()
+    }
+
+    /// Who sits in each seat.
+    pub fn seats(&self) -> &[(G::Seat, PlayerId)] {
+        &self.seats
+    }
+
+    /// Every step taken since the table was created, hidden information included.
+    pub fn log(&self) -> &[StepOf<G>] {
+        self.session.log()
+    }
+
+    /// What `seat` may see of the game.
+    pub fn observe(&self, seat: G::Seat) -> G::Observation {
+        self.session.observe(seat)
+    }
+
+    /// The seat `player` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotSeated`] when `player` holds no seat at this table.
+    pub fn seat_of(&self, player: PlayerId) -> Result<G::Seat, NotSeated> {
+        self.seats
+            .iter()
+            .find(|&&(_, seated)| seated == player)
+            .map(|&(seat, _)| seat)
+            .ok_or(NotSeated)
+    }
+}
+
+/// The player holds no seat at the table.
+#[derive(Debug, Error)]
+#[error("the player holds no seat at this table")]
+pub struct NotSeated;

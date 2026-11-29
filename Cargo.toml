@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/domain/*", "crates/adapters/*", "crates/test-utils"]
 
 [workspace.package]
 version = "0.0.0"
@@ -11,9 +11,12 @@ repository = "https://github.com/shuftle/shuftle-server"
 publish = false
 
 [workspace.dependencies]
-shuftle-proto = { path = "crates/shuftle-proto" }
-shuftle-server = { path = "crates/shuftle-server" }
+grpc = { path = "crates/adapters/grpc" }
+identity = { path = "crates/domain/identity" }
+proto = { path = "crates/adapters/proto" }
+tables = { path = "crates/domain/tables" }
 test-utils = { path = "crates/test-utils" }
+valkey = { path = "crates/adapters/valkey" }
 
 # gRPC and gRPC-Web, generated from the protocol submodule without protoc.
 tonic = "0.14"
@@ -57,6 +60,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 url = { version = "2", features = ["serde"] }
+
+# Game rules.
+shuftlib = "0.7"
+
+# Live state.
+redis = { version = "1", features = ["tokio-comp", "connection-manager", "streams"] }
+
+# Domain identifiers.
+uuid = { version = "1", features = ["v4"] }
 
 # Errors.
 anyhow = "1"

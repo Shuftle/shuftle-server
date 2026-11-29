@@ -10,7 +10,7 @@ use prost::Message;
 use semver::Version;
 
 fn main() -> anyhow::Result<()> {
-    let protocol = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("../../shuftle-protocol");
+    let protocol = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("../../../shuftle-protocol");
     let proto_root = protocol.join("proto");
     let version_file = protocol.join("version.txt");
     println!("cargo::rerun-if-changed={}", proto_root.display());
@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     tonic_prost_build::configure()
         .client_mod_attribute(".", "#[cfg(feature = \"client\")]")
         // Keeps the stream message small: a snapshot is far larger than the other variants.
-        .boxed(".shuftle.table.v1.SubscribeResponse.kind.snapshot")
+        .boxed(".shuftle.table.v1alpha1.SubscribeResponse.kind.snapshot")
         .include_file("protos.rs")
         .compile_fds(descriptors)?;
 

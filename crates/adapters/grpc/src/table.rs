@@ -1,0 +1,118 @@
+//! Tables: seated players follow and play their games.
+
+use anyhow::Context;
+use identity::PlayerId;
+use proto::shuftle::table::v1alpha1::{
+    ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
+    ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View,
+    subscribe_response::Kind, table_service_server::TableService, view::Game,
+};
+use tables::{NotSeated, TableId};
+use tonic::{
+    Request, Response, Status,
+    codegen::tokio_stream::{self, Once},
+};
+use valkey::{AnyTable, LoadError, Store};
+
+/// Answers table calls from the tables kept in `store`.
+pub struct Tables {
+    /// Where the tables are kept.
+    pub store: Store,
+}
+
+#[tonic::async_trait]
+impl TableService for Tables {
+    type SubscribeStream = Once<Result<SubscribeResponse, Status>>;
+
+    async fn subscribe(
+        &self,
+        request: Request<SubscribeRequest>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let player = caller(&request)?;
+        let request = request.into_inner();
+        let id: TableId = request
+            .table_id
+            .ok_or_else(|| Status::invalid_argument("table_id is missing"))?
+            .value
+            .parse()
+            .map_err(|_| Status::invalid_argument("table_id is not a table id"))?;
+        if request.since_step != 0 {
+            return Err(Status::unimplemented(
+                "resuming from since_step above 0 is not implemented yet",
+            ));
+        }
+        let snapshot = match self.store.load_table(id).await.map_err(load_status)? {
+            AnyTable::Tressette(table) => {
+                let seat = table.seat_of(player).map_err(not_seated_status)?;
+                Snapshot {
+                    step_no: step_no(table.log().len())?,
+                    view: Some(View {
+                        game: Some(Game::Tressette(
+                            table.observe(seat).try_into().map_err(internal_status)?,
+                        )),
+                    }),
+                }
+            }
+        };
+        Ok(Response::new(tokio_stream::once(Ok(SubscribeResponse {
+            kind: Some(Kind::Snapshot(Box::new(snapshot))),
+        }))))
+    }
+
+    async fn act(&self, _request: Request<ActRequest>) -> Result<Response<ActResponse>, Status> {
+        Err(Status::unimplemented("Act is not implemented yet"))
+    }
+
+    async fn forfeit(
+        &self,
+        _request: Request<ForfeitRequest>,
+    ) -> Result<Response<ForfeitResponse>, Status> {
+        Err(Status::unimplemented("Forfeit is not implemented yet"))
+    }
+
+    async fn list_active_tables(
+        &self,
+        _request: Request<ListActiveTablesRequest>,
+    ) -> Result<Response<ListActiveTablesResponse>, Status> {
+        Err(Status::unimplemented(
+            "ListActiveTables is not implemented yet",
+        ))
+    }
+}
+
+/// The gRPC status telling the caller what to do about `error`.
+fn load_status(error: LoadError) -> Status {
+    match error {
+        LoadError::NotFound => Status::not_found("no such table"),
+        LoadError::Internal(error) => internal_status(error),
+    }
+}
+
+/// The gRPC status for `error`, a failure the caller can do nothing about.
+fn internal_status(_error: anyhow::Error) -> Status {
+    Status::internal("internal server error")
+}
+
+/// The player making `request`, as the authentication layer found it in the access token.
+fn caller<T>(request: &Request<T>) -> Result<PlayerId, Status> {
+    request
+        .extensions()
+        .get::<PlayerId>()
+        .copied()
+        .context(
+            "the authentication layer should have stored the caller's player id. This is a bug.",
+        )
+        .map_err(internal_status)
+}
+
+/// The number of the last of `steps` steps.
+fn step_no(steps: usize) -> Result<u64, Status> {
+    u64::try_from(steps)
+        .with_context(|| format!("{steps} steps should fit a u64. This is a bug."))
+        .map_err(internal_status)
+}
+
+/// The gRPC status telling the caller it holds no seat at the table.
+fn not_seated_status(NotSeated: NotSeated) -> Status {
+    Status::permission_denied("you hold no seat at this table")
+}

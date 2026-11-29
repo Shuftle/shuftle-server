@@ -16,6 +16,8 @@ pub struct Config {
     pub cors: Cors,
     /// How callers prove who they are.
     pub auth: Auth,
+    /// Where live state is kept.
+    pub valkey: Valkey,
 }
 
 impl FromStr for Config {
@@ -24,6 +26,14 @@ impl FromStr for Config {
     fn from_str(toml: &str) -> Result<Self, Self::Err> {
         toml::from_str(toml)
     }
+}
+
+/// The Valkey server holding live state.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Valkey {
+    /// The server's address, as a `redis://` URL.
+    pub url: Url,
 }
 
 /// The identity provider whose access tokens the server accepts.

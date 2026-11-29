@@ -1,11 +1,15 @@
 [package]
-name = "shuftle-server"
+name = "grpc"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "shuftle-server"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -14,8 +18,10 @@ headers.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 http.workspace = true
+identity.workspace = true
 serde.workspace = true
-shuftle-proto.workspace = true
+tables.workspace = true
+proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -24,6 +30,7 @@ tonic-web.workspace = true
 tower-http.workspace = true
 tower-layer.workspace = true
 tower-service.workspace = true
+valkey.workspace = true
 tonic-reflection = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 url.workspace = true
@@ -36,8 +43,8 @@ dev = ["dep:tonic-reflection"]
 testing = ["dep:proptest"]
 
 [dev-dependencies]
-shuftle-proto = { workspace = true, features = ["client"] }
-shuftle-server = { workspace = true, features = ["testing"] }
+proto = { workspace = true, features = ["client"] }
+grpc = { workspace = true, features = ["testing"] }
 semver.workspace = true
 test-utils.workspace = true
 bytes.workspace = true
@@ -48,6 +55,8 @@ tokio = { workspace = true, features = ["test-util"] }
 prost.workspace = true
 prost-types.workspace = true
 tonic-prost.workspace = true
+shuftlib = { workspace = true, features = ["testing"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Debug,
-    future,
+    fs, future,
     net::SocketAddr,
     sync::{
         Arc, LazyLock, RwLock,
@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use aws_lc_rs::{
     encoding::AsDer,
     rsa::{KeyPair, KeySize},
@@ -19,6 +19,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use grpc::config::{Auth, Cors, Valkey};
 use http_body::Body;
 use http_body_util::Full;
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
@@ -38,17 +39,18 @@ use proptest::{
     strategy::Strategy,
     test_runner::{Config, TestCaseError, TestRunner},
 };
-use serde::Serialize;
-use shuftle_server::config::{Auth, Cors};
+use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, runtime::Builder};
 use url::Url;
+use uuid::Uuid;
+use valkey::Store;
 
 /// Starts the server on a free port of this machine, refusing every browser page, and returns its
 /// address. The server runs until the test's runtime shuts down.
 ///
 /// # Errors
 ///
-/// Returns the error that kept the server from listening.
+/// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server() -> anyhow::Result<SocketAddr> {
     spawn_server_with_keys(KeyServer::start(&[TestKey::published()?]).await?.url()).await
 }
@@ -58,7 +60,7 @@ pub async fn spawn_server() -> anyhow::Result<SocketAddr> {
 ///
 /// # Errors
 ///
-/// Returns the error that kept the server from listening.
+/// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     spawn(cors, keys.url().clone()).await
@@ -69,7 +71,7 @@ pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
 ///
 /// # Errors
 ///
-/// Returns the error that kept the server from listening.
+/// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr> {
     spawn(
         Cors {
@@ -81,17 +83,45 @@ pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr
 }
 
 /// Starts the server on a free port of this machine with `cors`, trusting the keys published at
-/// `jwks_url`, and returns its address.
+/// `jwks_url`, keeping live state in the test Valkey, and returns its address.
 async fn spawn(cors: Cors, jwks_url: Url) -> anyhow::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    tokio::spawn(shuftle_server::serve(
+    tokio::spawn(grpc::serve(
         listener,
         cors,
         test_auth(jwks_url)?,
+        test_store().await?,
         future::pending(),
     ));
     Ok(address)
+}
+
+/// The configuration file naming the services `scripts/db.sh start` runs.
+const TEST_CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/test.toml");
+
+/// The part of the server's configuration the tests read from [`TEST_CONFIG`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestConfig {
+    /// The test Valkey.
+    valkey: Valkey,
+}
+
+/// Connects to the test Valkey named in `config/test.toml`.
+///
+/// # Errors
+///
+/// Returns the error that kept the file from being read or the connection from opening; run
+/// `scripts/db.sh start` first.
+pub async fn test_store() -> anyhow::Result<Store> {
+    let config: TestConfig = toml::from_str(
+        &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
+    )
+    .with_context(|| format!("reading {TEST_CONFIG}"))?;
+    Store::connect(&config.valkey.url)
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
 }
 
 /// Runs `future` to completion on a single-threaded runtime of its own, as `#[tokio::test]` does,
@@ -449,4 +479,9 @@ fn encode(keys: &RwLock<JwkSet>) -> anyhow::Result<Bytes> {
         .read()
         .map_err(|error| anyhow!("reading the published keys: {error}"))?;
     Ok(Bytes::from(serde_json::to_vec(&*keys)?))
+}
+
+/// Text that is not a UUID: up to 40 printable characters in any script.
+pub fn not_a_uuid() -> impl Strategy<Value = String> {
+    "\\PC{0,40}".prop_filter("a UUID", |text| Uuid::parse_str(text).is_err())
 }
