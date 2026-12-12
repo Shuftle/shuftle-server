@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 identity.workspace = true
-rand.workspace = true
 shuftlib.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

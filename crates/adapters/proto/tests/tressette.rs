@@ -11,14 +11,14 @@ use proptest::{
 use proto::shuftle::{cards::v1alpha1 as cards_wire, tressette::v1alpha1 as wire};
 use shuftlib::{
     cards::italian::ItalianCard,
-    engine::{Observation, Status, StepOf, Viewer, Waiting},
+    engine::{Notice, Observation, Status, StepOf, UpdateSeenOf, Viewer, Waiting},
     testing::{
         action_strategy, config_strategy, deal_strategy, played_session_strategy, seat_strategy,
         signal_strategy, step_strategy,
     },
     tressette::{
-        Action, Config, Deal, Outcome, PerSeat, PerTeam, Seat, Team, Tressette, TressetteCard,
-        View,
+        Action, Config, Deal, Event, Outcome, PerSeat, PerTeam, Seat, Team, Tressette,
+        TressetteCard, View,
         declaration::{Declaration, DeclarationSeen},
         signal::Signal,
     },
@@ -268,7 +268,7 @@ fn expected(view: &View) -> ReadView {
         tricks_taken: view.tricks_taken(),
         score: view.score(),
         dealer: view.dealer(),
-        legal_cards: view.legal_cards(),
+        legal_cards: view.legal_cards().to_vec(),
         declarable: view.declarable().to_vec(),
         leads: view.leads().to_vec(),
         declared: view.declared().clone(),
@@ -449,5 +449,166 @@ proptest! {
         prop_assert_eq!(read.declarable, expected.declarable);
         prop_assert_eq!(read.leads, expected.leads);
         prop_assert_eq!(read.declared, expected.declared);
+    }
+}
+
+/// An update as read back from the protocol, with completed tricks as their parts.
+#[derive(Debug, PartialEq)]
+struct ReadUpdate {
+    notice: Notice<Seat>,
+    events: Vec<ReadEvent>,
+}
+
+/// A tressette event as read back from the protocol, with a completed trick as its parts.
+#[derive(Debug, PartialEq)]
+enum ReadEvent {
+    HandDealt {
+        dealer: Seat,
+    },
+    CardsReceived {
+        cards: Vec<TressetteCard>,
+    },
+    CardPlayed {
+        seat: Seat,
+        card: TressetteCard,
+    },
+    Signalled {
+        seat: Seat,
+        signal: Signal,
+    },
+    Declared {
+        seat: Seat,
+        declaration: DeclarationSeen,
+    },
+    TrickTaken {
+        leader: Seat,
+        cards: Vec<TressetteCard>,
+        taker: Seat,
+        signal: Option<Signal>,
+    },
+    HandScored {
+        points: PerTeam<u8>,
+        score: PerTeam<u8>,
+    },
+    Forfeited {
+        seat: Seat,
+    },
+    GameWon {
+        winner: Team,
+    },
+}
+
+/// What reading `update` back from the protocol must give.
+fn expected_update(update: &UpdateSeenOf<Tressette>) -> ReadUpdate {
+    ReadUpdate {
+        notice: *update.notice(),
+        events: update.events().iter().map(expected_event).collect(),
+    }
+}
+
+/// What reading `event` back from the protocol must give.
+fn expected_event(event: &Event) -> ReadEvent {
+    match event {
+        &Event::HandDealt { dealer } => ReadEvent::HandDealt { dealer },
+        Event::CardsReceived { cards } => ReadEvent::CardsReceived {
+            cards: cards.to_vec(),
+        },
+        &Event::CardPlayed { seat, card } => ReadEvent::CardPlayed { seat, card },
+        &Event::Signalled { seat, signal } => ReadEvent::Signalled { seat, signal },
+        &Event::Declared { seat, declaration } => ReadEvent::Declared { seat, declaration },
+        Event::TrickTaken { trick } => ReadEvent::TrickTaken {
+            leader: trick.leader(),
+            cards: trick.cards().to_vec(),
+            taker: trick.taker(),
+            signal: trick.signal(),
+        },
+        &Event::HandScored { points, score } => ReadEvent::HandScored { points, score },
+        &Event::Forfeited { seat } => ReadEvent::Forfeited { seat },
+        &Event::GameWon { winner } => ReadEvent::GameWon { winner },
+    }
+}
+
+/// Reads an update the way the protocol documents its fields.
+fn read_update(update: wire::Update) -> anyhow::Result<ReadUpdate> {
+    let notice = match update
+        .notice
+        .context("the update has no notice")?
+        .kind
+        .context("the notice has no kind")?
+    {
+        wire::notice::Kind::Chance(_) => Notice::Chance,
+        wire::notice::Kind::Acted(acted) => Notice::Acted {
+            seat: read_seat(acted.seat)?,
+        },
+        wire::notice::Kind::Forfeit(forfeit) => Notice::Forfeited {
+            seat: read_seat(forfeit.seat)?,
+        },
+    };
+    Ok(ReadUpdate {
+        notice,
+        events: update
+            .events
+            .into_iter()
+            .map(read_event)
+            .collect::<anyhow::Result<_>>()?,
+    })
+}
+
+/// Reads an event the way the protocol documents its fields.
+fn read_event(event: wire::Event) -> anyhow::Result<ReadEvent> {
+    use wire::event::Kind;
+    Ok(match event.kind.context("the event has no kind")? {
+        Kind::HandDealt(dealt) => ReadEvent::HandDealt {
+            dealer: read_seat(dealt.dealer)?,
+        },
+        Kind::CardsReceived(received) => ReadEvent::CardsReceived {
+            cards: read_cards(received.cards)?,
+        },
+        Kind::CardPlayed(played) => ReadEvent::CardPlayed {
+            seat: read_seat(played.seat)?,
+            card: read_card(played.card.context("the card played is missing")?)?,
+        },
+        Kind::Signalled(signalled) => ReadEvent::Signalled {
+            seat: read_seat(signalled.seat)?,
+            signal: read_signal(signalled.signal)?,
+        },
+        Kind::Declared(declared) => ReadEvent::Declared {
+            seat: read_seat(declared.seat)?,
+            declaration: read_seen(declared.seen.context("the declaration is missing")?)?,
+        },
+        Kind::TrickTaken(taken) => {
+            let trick = taken.trick.context("the trick taken is missing")?;
+            ReadEvent::TrickTaken {
+                leader: read_seat(trick.leader)?,
+                cards: read_cards(trick.cards)?,
+                taker: read_seat(trick.taker)?,
+                signal: trick.signal.map(read_signal).transpose()?,
+            }
+        }
+        Kind::HandScored(scored) => ReadEvent::HandScored {
+            points: read_per_team(scored.points.context("the hand's points are missing")?)?,
+            score: read_per_team(scored.score.context("the game's score is missing")?)?,
+        },
+        Kind::Forfeited(forfeited) => ReadEvent::Forfeited {
+            seat: read_seat(forfeited.seat)?,
+        },
+        Kind::GameWon(won) => ReadEvent::GameWon {
+            winner: read_team(won.winner)?,
+        },
+    })
+}
+
+proptest! {
+    #[test]
+    fn updates_survive_the_protocol(session in played_session_strategy(), viewer in viewer()) {
+        let updates = session
+            .updates_for(viewer, 0)
+            .map_err(|error| TestCaseError::fail(format!("{error:#}")))?;
+        for update in updates {
+            let expected = expected_update(&update);
+            let read = read_update(wire::Update::from(update))
+                .map_err(|error| TestCaseError::fail(format!("{error:#}")))?;
+            prop_assert_eq!(read, expected);
+        }
     }
 }

@@ -13,7 +13,7 @@ use valkey::{AnySteps, AnyTable, AppendError};
 async fn a_second_append_after_the_same_step_is_a_conflict() -> anyhow::Result<()> {
     let deal = unshuffled_deal()?;
     let mut session = Session::<Tressette>::new(Config::default());
-    session.resolve_chance_with(deal)?;
+    session.apply_chance(deal)?;
     let seat = *session
         .status()
         .to_act()

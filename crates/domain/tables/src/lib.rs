@@ -4,8 +4,10 @@ use std::{fmt, str::FromStr};
 
 use anyhow::anyhow;
 use identity::PlayerId;
-use rand::Rng;
-use shuftlib::engine::{self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf};
+use shuftlib::{
+    engine::{self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf},
+    rand::Rng,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -50,7 +52,7 @@ impl<G: Game> NewTable<G> {
     ///
     /// Returns why `players` does not fill every seat of the game exactly once.
     pub fn new(config: G::Config, players: Vec<(G::Seat, PlayerId)>) -> Result<Self, SeatingError> {
-        for &seat in G::new(&config).seats() {
+        for &seat in G::seats(&config) {
             match players.iter().filter(|&&(given, _)| given == seat).count() {
                 0 => return Err(SeatingError(format!("seat {seat:?} is missing"))),
                 1 => {}
@@ -91,7 +93,7 @@ impl<G: Game> Table<G> {
     /// Returns why the new game does not accept `chance`.
     pub fn start(table: NewTable<G>, chance: G::Chance) -> Result<Self, ChanceError<G::Error>> {
         let mut session = Session::new(table.config);
-        session.resolve_chance_with(chance)?;
+        session.apply_chance(chance)?;
         Ok(Self {
             seats: table.seats,
             session,
