@@ -2189,6 +2189,7 @@ dependencies = [
 name = "tables"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "identity",
  "proptest",
  "shuftlib",

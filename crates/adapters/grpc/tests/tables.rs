@@ -276,6 +276,19 @@ async fn acting_at_a_table_without_a_seat_is_permission_denied() -> anyhow::Resu
     Ok(())
 }
 
+/// Stores a table playing with `config`, just after `deal`, where `PLAYER` holds `seat` and other
+/// players the rest, and returns its id.
+async fn table_with_player(config: Config, deal: Deal, seat: Seat) -> anyhow::Result<TableId> {
+    let table = Table::start(NewTable::<Tressette>::new(config, seating(seat)?)?, deal)?;
+    let id = test_store()
+        .await?
+        .create_table(AnyTable::Tressette(table))
+        .await?;
+    Ok(TableId {
+        value: id.to_string(),
+    })
+}
+
 #[test]
 fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
     let after_the_deal = 1;
@@ -292,17 +305,7 @@ fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
             .first()
             .context("a seat acts after the deal")?;
         let card = deal.hands()[seat][0];
-        let table = Table::start(
-            NewTable::<Tressette>::new(Config::default(), seating(seat)?)?,
-            deal,
-        )?;
-        let id = test_store()
-            .await?
-            .create_table(AnyTable::Tressette(table))
-            .await?;
-        let table_id = TableId {
-            value: id.to_string(),
-        };
+        let table_id = table_with_player(Config::default(), deal, seat).await?;
 
         let result = act(address, table_id, step_no, Action::Play(card)).await?;
 
@@ -314,4 +317,38 @@ fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
         );
         Ok(())
     })
+}
+
+/// Whether `seat` may act once `deal` starts a game with `config`.
+fn acts_after(config: Config, deal: &Deal, seat: Seat) -> anyhow::Result<bool> {
+    let mut session = Session::<Tressette>::new(config);
+    session.resolve_chance_with(deal.clone())?;
+    Ok(session.status().to_act().contains(&seat))
+}
+
+#[test]
+fn acting_out_of_turn_is_a_failed_precondition() -> anyhow::Result<()> {
+    let cases = (config_strategy(), deal_strategy(), seat_strategy())
+        .prop_filter("a seat whose turn it is not", |(config, deal, seat)| {
+            matches!(acts_after(*config, deal, *seat), Ok(false))
+        });
+    check_against_server(
+        file!(),
+        &cases,
+        |address, (config, deal, seat)| async move {
+            let card = deal.hands()[seat][0];
+            let after_the_deal = 1;
+            let table_id = table_with_player(config, deal, seat).await?;
+
+            let result = act(address, table_id, after_the_deal, Action::Play(card)).await?;
+
+            ensure!(
+                result
+                    .as_ref()
+                    .is_err_and(|status| status.code() == Code::FailedPrecondition),
+                "got {result:?}, expected FAILED_PRECONDITION"
+            );
+            Ok(())
+        },
+    )
 }

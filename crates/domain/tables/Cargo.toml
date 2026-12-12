@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 identity.workspace = true
 shuftlib.workspace = true
 thiserror.workspace = true

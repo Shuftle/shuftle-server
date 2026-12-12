@@ -2,8 +2,9 @@
 
 use std::{fmt, str::FromStr};
 
+use anyhow::anyhow;
 use identity::PlayerId;
-use shuftlib::engine::{ChanceError, Game, ReplayErrorOf, Session, StepOf};
+use shuftlib::engine::{self, ChanceError, Game, ReplayErrorOf, Session, StepOf};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -148,14 +149,24 @@ impl<G: Game> Table<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`ActError::Stale`] when the player has not seen the last step, and
-    /// [`ActError::NotSeated`] when the player holds no seat at this table.
-    pub fn act(&mut self, request: Move<G>) -> Result<Vec<StepOf<G>>, ActError> {
+    /// Returns [`ActError::Stale`] when the player has not seen the last step,
+    /// [`ActError::NotSeated`] when the player holds no seat at this table, and
+    /// [`ActError::Refused`] when the game does not accept the action.
+    pub fn act(&mut self, request: Move<G>) -> Result<Vec<StepOf<G>>, ActErrorOf<G>> {
         if usize::try_from(request.step_no.0).ok() != Some(self.log().len()) {
             return Err(ActError::Stale);
         }
-        self.seat_of(request.player)
+        let seat = self
+            .seat_of(request.player)
             .map_err(|NotSeated| ActError::NotSeated)?;
+        self.session
+            .act(seat, request.action)
+            .map_err(|error| match error {
+                engine::ActError::AwaitingChance => ActError::Internal(anyhow!(
+                    "a stored table should never wait for a chance outcome. This is a bug."
+                )),
+                error => ActError::Refused(error),
+            })?;
         Ok(Vec::new())
     }
 }
@@ -174,16 +185,26 @@ pub struct Move<G: Game> {
     pub action: G::Action,
 }
 
-/// Why a move was refused: one variant per thing the caller must do.
+/// Why a move was refused: one variant per thing the caller must do. Each carries the chain of
+/// causes.
 #[derive(Debug, Error)]
-pub enum ActError {
+pub enum ActError<S: fmt::Debug, E> {
     /// The table has moved past the last step the player has seen.
     #[error("the table has moved past the step the player has seen")]
     Stale,
     /// The player holds no seat at the table.
     #[error("the player holds no seat at this table")]
     NotSeated,
+    /// The game does not accept the action.
+    #[error("the game does not accept the action")]
+    Refused(#[source] engine::ActError<S, E>),
+    /// The table is in a state the server should never store.
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
 }
+
+/// Why a move was refused at a table playing `G`.
+pub type ActErrorOf<G> = ActError<<G as Game>::Seat, <G as Game>::Error>;
 
 /// The player holds no seat at the table.
 #[derive(Debug, Error)]
