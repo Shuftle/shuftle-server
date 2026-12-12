@@ -1,18 +1,24 @@
 //! Tables: seated players follow and play their games.
 
+use std::fmt;
+
 use anyhow::Context;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
     ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
-    ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View,
+    ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View, action,
     subscribe_response::Kind, table_service_server::TableService, view::Game,
 };
-use tables::{NotSeated, TableId};
+use rand::{
+    SeedableRng,
+    rngs::{StdRng, SysRng},
+};
+use tables::{ActError, Move, NotSeated, StepNo, TableId};
 use tonic::{
     Request, Response, Status,
     codegen::tokio_stream::{self, Once},
 };
-use valkey::{AnyTable, LoadError, Store};
+use valkey::{AnySteps, AnyTable, AppendError, LoadError, Store};
 
 /// Answers table calls from the tables kept in `store`.
 pub struct Tables {
@@ -30,12 +36,7 @@ impl TableService for Tables {
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let player = caller(&request)?;
         let request = request.into_inner();
-        let id: TableId = request
-            .table_id
-            .ok_or_else(|| Status::invalid_argument("table_id is missing"))?
-            .value
-            .parse()
-            .map_err(|_| Status::invalid_argument("table_id is not a table id"))?;
+        let id = table_id(request.table_id)?;
         if request.since_step != 0 {
             return Err(Status::unimplemented(
                 "resuming from since_step above 0 is not implemented yet",
@@ -59,8 +60,42 @@ impl TableService for Tables {
         }))))
     }
 
-    async fn act(&self, _request: Request<ActRequest>) -> Result<Response<ActResponse>, Status> {
-        Err(Status::unimplemented("Act is not implemented yet"))
+    async fn act(&self, request: Request<ActRequest>) -> Result<Response<ActResponse>, Status> {
+        let player = caller(&request)?;
+        let request = request.into_inner();
+        let id = table_id(request.table_id)?;
+        let action = request
+            .action
+            .ok_or_else(|| Status::invalid_argument("action is missing"))?
+            .game
+            .ok_or_else(|| Status::invalid_argument("action names no game"))?;
+        match self.store.load_table(id).await.map_err(load_status)? {
+            AnyTable::Tressette(mut table) => {
+                let action::Game::Tressette(action) = action;
+                let action = action
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("action is not a tressette action"))?;
+                let step_no = StepNo(request.step_no);
+                let mut rng = StdRng::try_from_rng(&mut SysRng)
+                    .context("seeding a generator from the system")
+                    .map_err(internal_status)?;
+                let steps = table
+                    .act(
+                        Move {
+                            player,
+                            step_no,
+                            action,
+                        },
+                        &mut rng,
+                    )
+                    .map_err(act_status)?;
+                self.store
+                    .append(id, step_no, AnySteps::Tressette(steps))
+                    .await
+                    .map_err(append_status)?;
+            }
+        }
+        Ok(Response::new(ActResponse {}))
     }
 
     async fn forfeit(
@@ -110,6 +145,37 @@ fn step_no(steps: usize) -> Result<u64, Status> {
     u64::try_from(steps)
         .with_context(|| format!("{steps} steps should fit a u64. This is a bug."))
         .map_err(internal_status)
+}
+
+/// The table named by `id`, as the caller sent it.
+fn table_id(id: Option<proto::shuftle::table::v1alpha1::TableId>) -> Result<TableId, Status> {
+    id.ok_or_else(|| Status::invalid_argument("table_id is missing"))?
+        .value
+        .parse()
+        .map_err(|_| Status::invalid_argument("table_id is not a table id"))
+}
+
+/// The gRPC status telling the caller what to do about `error`.
+fn act_status<S: fmt::Debug, E: fmt::Display>(error: ActError<S, E>) -> Status {
+    match error {
+        ActError::Stale => stale_status(),
+        ActError::NotSeated => not_seated_status(NotSeated),
+        ActError::Refused(error) => Status::failed_precondition(error.to_string()),
+        ActError::Internal(error) => internal_status(error),
+    }
+}
+
+/// The gRPC status telling the caller what to do about `error`.
+fn append_status(error: AppendError) -> Status {
+    match error {
+        AppendError::Conflict => stale_status(),
+        AppendError::Internal(error) => internal_status(error),
+    }
+}
+
+/// The gRPC status telling the caller the table has moved past the step it has seen.
+fn stale_status() -> Status {
+    Status::aborted("the table has moved on: catch up and decide again")
 }
 
 /// The gRPC status telling the caller it holds no seat at the table.

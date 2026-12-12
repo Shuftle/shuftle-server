@@ -40,6 +40,11 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 use serde::{Deserialize, Serialize};
+use shuftlib::{
+    cards::deck::Deck,
+    tressette::{self, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
+};
+use tables::{NewTable, Table};
 use tokio::{net::TcpListener, runtime::Builder};
 use url::Url;
 use uuid::Uuid;
@@ -484,4 +489,42 @@ fn encode(keys: &RwLock<JwkSet>) -> anyhow::Result<Bytes> {
 /// Text that is not a UUID: up to 40 printable characters in any script.
 pub fn not_a_uuid() -> impl Strategy<Value = String> {
     "\\PC{0,40}".prop_filter("a UUID", |text| Uuid::parse_str(text).is_err())
+}
+
+/// The unshuffled deck dealt by north.
+///
+/// # Errors
+///
+/// Returns why the deck could not be dealt.
+pub fn unshuffled_deal() -> anyhow::Result<Deal> {
+    let mut deck = Deck::italian();
+    let mut hand = || -> anyhow::Result<[TressetteCard; HAND_SIZE]> {
+        deck.draw_n(HAND_SIZE)
+            .context("the deck holds a hand for every seat")?
+            .map(TressetteCard::from)
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|cards: Vec<_>| anyhow!("drew {} cards, not {HAND_SIZE}", cards.len()))
+    };
+    let hands = PerSeat {
+        north: hand()?,
+        east: hand()?,
+        south: hand()?,
+        west: hand()?,
+    };
+    Ok(Deal::new(Seat::North, hands)?)
+}
+
+/// A table just after the unshuffled deal, with default rules and a random player in every seat.
+///
+/// # Errors
+///
+/// Returns why the table could not be set up.
+pub fn dealt_table() -> anyhow::Result<Table<Tressette>> {
+    let players = Seat::ALL
+        .into_iter()
+        .map(|seat| Ok((seat, Uuid::new_v4().to_string().parse()?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let table = NewTable::<Tressette>::new(tressette::Config::default(), players)?;
+    Ok(Table::start(table, unshuffled_deal()?)?)
 }

@@ -2,8 +2,10 @@
 
 use std::{fmt, str::FromStr};
 
+use anyhow::anyhow;
 use identity::PlayerId;
-use shuftlib::engine::{ChanceError, Game, ReplayErrorOf, Session, StepOf};
+use rand::Rng;
+use shuftlib::engine::{self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -143,7 +145,81 @@ impl<G: Game> Table<G> {
             .map(|&(seat, _)| seat)
             .ok_or(NotSeated)
     }
+
+    /// Takes `request.action` for `request.player`, then draws from `rng` every chance outcome the
+    /// game waits for, such as the next deal. Returns the steps taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActError::Stale`] when the player has not seen the last step,
+    /// [`ActError::NotSeated`] when the player holds no seat at this table, and
+    /// [`ActError::Refused`] when the game does not accept the action.
+    pub fn act(
+        &mut self,
+        request: Move<G>,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<StepOf<G>>, ActErrorOf<G>> {
+        if usize::try_from(request.step_no.0).ok() != Some(self.log().len()) {
+            return Err(ActError::Stale);
+        }
+        let seat = self
+            .seat_of(request.player)
+            .map_err(|NotSeated| ActError::NotSeated)?;
+        let before = self.log().len();
+        self.session
+            .act(seat, request.action)
+            .map_err(|error| match error {
+                engine::ActError::AwaitingChance => ActError::Internal(anyhow!(
+                    "a stored table should never wait for a chance outcome. This is a bug."
+                )),
+                error => ActError::Refused(error),
+            })?;
+        while matches!(self.session.status(), Status::Chance) {
+            self.session.resolve_chance(rng).map_err(|error| {
+                ActError::Internal(anyhow!(
+                    "the game waits for a chance outcome, so drawing one should succeed, but \
+                     {error}. This is a bug."
+                ))
+            })?;
+        }
+        Ok(self.log()[before..].to_vec())
+    }
 }
+
+/// The number of a step: the count of steps taken up to and including it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepNo(pub u64);
+
+/// A player's request to act at a table.
+pub struct Move<G: Game> {
+    /// Who asks to act.
+    pub player: PlayerId,
+    /// The last step the player has seen.
+    pub step_no: StepNo,
+    /// The action to take.
+    pub action: G::Action,
+}
+
+/// Why a move was refused: one variant per thing the caller must do. Each carries the chain of
+/// causes.
+#[derive(Debug, Error)]
+pub enum ActError<S: fmt::Debug, E> {
+    /// The table has moved past the last step the player has seen.
+    #[error("the table has moved past the step the player has seen")]
+    Stale,
+    /// The player holds no seat at the table.
+    #[error("the player holds no seat at this table")]
+    NotSeated,
+    /// The game does not accept the action.
+    #[error("the game does not accept the action")]
+    Refused(#[source] engine::ActError<S, E>),
+    /// The table is in a state the server should never store, or a chance outcome failed.
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
+}
+
+/// Why a move was refused at a table playing `G`.
+pub type ActErrorOf<G> = ActError<<G as Game>::Seat, <G as Game>::Error>;
 
 /// The player holds no seat at the table.
 #[derive(Debug, Error)]

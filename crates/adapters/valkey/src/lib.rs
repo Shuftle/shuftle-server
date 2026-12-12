@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use anyhow::{Context, bail};
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
-use redis::{Client, aio::ConnectionManager, streams::StreamRangeReply};
+use redis::{Client, Cmd, aio::ConnectionManager, streams::StreamRangeReply};
 use shuftlib::{
     engine::StepOf,
     tressette::{self, Seat, Tressette},
 };
-use tables::{NewTable, Table, TableId};
+use tables::{NewTable, StepNo, Table, TableId};
 use thiserror::Error;
 use url::Url;
 
-/// The field of a stream entry holding the encoded step.
-const STEP_FIELD: &str = "step";
+/// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
+/// carries only the generic `ERR` code, so the text is what identifies it.
+const ID_NOT_ABOVE_LAST: &str = "equal or smaller than the target stream top item";
 
 /// A connection to Valkey, shared by every call and reconnecting on its own.
 #[derive(Clone)]
@@ -44,7 +45,7 @@ impl Store {
     /// Returns the error that kept Valkey from storing the table.
     pub async fn create_table(&self, table: AnyTable) -> anyhow::Result<TableId> {
         let id = TableId::random();
-        let (game, seats, steps) = match &table {
+        let (game, seats, records) = match &table {
             AnyTable::Tressette(table) => (
                 Game::Tressette((*table.config()).into()),
                 table
@@ -55,9 +56,8 @@ impl Store {
                 table
                     .log()
                     .iter()
-                    .map(|step| wire::StepRecord {
-                        game: Some(wire::step_record::Game::Tressette(step.clone().into())),
-                    })
+                    .cloned()
+                    .map(tressette_record)
                     .collect::<Vec<_>>(),
             ),
         };
@@ -71,19 +71,48 @@ impl Store {
             .ignore()
             .hset_multiple(seats_key(id), &seats)
             .ignore();
-        for (index, step) in steps.iter().enumerate() {
-            pipe.xadd(
-                steps_key(id),
-                format!("{}-0", index + 1),
-                &[(STEP_FIELD, step.encode_to_vec())],
-            )
+        pipe.add_command(steps_entry(id, StepNo(0), &records))
             .ignore();
-        }
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
             .with_context(|| format!("storing table {id}"))?;
         Ok(id)
+    }
+
+    /// Appends `steps` to the table `id`, right after step `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppendError::Conflict`] when the table has moved past step `after`, and
+    /// [`AppendError::Internal`] when Valkey fails.
+    pub async fn append(
+        &self,
+        id: TableId,
+        after: StepNo,
+        steps: AnySteps,
+    ) -> Result<(), AppendError> {
+        let records = match steps {
+            AnySteps::Tressette(steps) => {
+                steps.into_iter().map(tressette_record).collect::<Vec<_>>()
+            }
+        };
+        let mut connection = self.connection.clone();
+        steps_entry(id, after, &records)
+            .query_async::<()>(&mut connection)
+            .await
+            .map_err(|error| {
+                if error
+                    .detail()
+                    .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
+                {
+                    AppendError::Conflict
+                } else {
+                    AppendError::Internal(
+                        anyhow::Error::new(error).context(format!("appending to table {id}")),
+                    )
+                }
+            })
     }
 
     /// Loads the table `id`.
@@ -121,8 +150,8 @@ fn seats_key(id: TableId) -> String {
     format!("table:{id}:seats")
 }
 
-/// The key of the stream holding the steps of the table `id`, each entry's ID being its step
-/// number.
+/// The key of the stream holding the steps of the table `id`: one entry per request, its ID being
+/// the number of its first step and its fields the steps, named by step number.
 fn steps_key(id: TableId) -> String {
     format!("table:{id}:steps")
 }
@@ -135,24 +164,35 @@ fn read_table(
 ) -> anyhow::Result<AnyTable> {
     let config = wire::Config::decode(config)
         .context("the stored config should decode, as the server wrote it. This is a bug.")?;
-    let records = steps
-        .ids
-        .iter()
-        .map(|entry| {
-            let step = entry.get::<Vec<u8>>(STEP_FIELD).with_context(|| {
-                format!(
-                    "the stored entry {} should hold an encoded step. This is a bug.",
-                    entry.id
-                )
-            })?;
-            wire::StepRecord::decode(step.as_slice()).with_context(|| {
-                format!(
-                    "the stored step {} should decode, as the server wrote it. This is a bug.",
-                    entry.id
-                )
+    let mut records = Vec::new();
+    for entry in &steps.ids {
+        let mut fields = entry
+            .map
+            .keys()
+            .map(|name| {
+                let step_no = name.parse::<u64>().with_context(|| {
+                    format!(
+                        "the stored field {name:?} of entry {} should be a step number. This is \
+                         a bug.",
+                        entry.id
+                    )
+                })?;
+                Ok((step_no, name))
             })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        fields.sort_unstable();
+        for (step_no, name) in fields {
+            let step = entry.get::<Vec<u8>>(name).with_context(|| {
+                format!("the stored step {step_no} should be encoded bytes. This is a bug.")
+            })?;
+            records.push(wire::StepRecord::decode(step.as_slice()).with_context(|| {
+                format!(
+                    "the stored step {step_no} should decode, as the server wrote it. This is a \
+                     bug."
+                )
+            })?);
+        }
+    }
     match config
         .game
         .context("the stored config should name a game. This is a bug.")?
@@ -223,8 +263,44 @@ pub enum LoadError {
     Internal(#[source] anyhow::Error),
 }
 
+/// Steps taken at a table, in any game the server plays.
+pub enum AnySteps {
+    /// Steps of a game of tressette.
+    Tressette(Vec<StepOf<Tressette>>),
+}
+
 /// A table in play, in any game the server plays.
 pub enum AnyTable {
     /// A game of tressette.
     Tressette(Table<Tressette>),
+}
+
+/// The command appending `records` to the table `id`, right after step `after`, as one entry
+/// whose ID is the number of its first step and whose fields are named by step number. Valkey
+/// refuses it when the stream already holds that step.
+fn steps_entry(id: TableId, after: StepNo, records: &[wire::StepRecord]) -> Cmd {
+    let fields = (after.0 + 1..)
+        .zip(records)
+        .map(|(step_no, record)| (step_no.to_string(), record.encode_to_vec()))
+        .collect::<Vec<_>>();
+    Cmd::xadd(steps_key(id), format!("{}-0", after.0 + 1), &fields)
+}
+
+/// How the tressette `step` is stored.
+fn tressette_record(step: StepOf<Tressette>) -> wire::StepRecord {
+    wire::StepRecord {
+        game: Some(wire::step_record::Game::Tressette(step.into())),
+    }
+}
+
+/// Why steps could not be appended: one variant per thing the caller must do. Each carries the
+/// chain of causes.
+#[derive(Debug, Error)]
+pub enum AppendError {
+    /// The table has moved past the step the steps follow.
+    #[error("the table has moved on")]
+    Conflict,
+    /// Valkey failed.
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
 }
