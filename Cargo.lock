@@ -2230,6 +2230,8 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "shuftlib",
+ "tables",
  "tokio",
  "toml",
  "url",
@@ -2685,7 +2687,9 @@ dependencies = [
  "redis",
  "shuftlib",
  "tables",
+ "test-utils",
  "thiserror",
+ "tokio",
  "url",
 ]
 

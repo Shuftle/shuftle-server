@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use anyhow::{Context, anyhow, bail, ensure};
+use anyhow::{Context, bail, ensure};
 use identity::PlayerId;
 use proptest::{
     prelude::{Strategy, any},
@@ -16,13 +16,15 @@ use proto::shuftle::{
     tressette::v1alpha1 as tressette_wire,
 };
 use shuftlib::{
-    cards::deck::Deck,
     engine::{self, Observation, Session},
     testing::{config_strategy, deal_strategy, played_session_strategy, seat_strategy},
-    tressette::{Action, Config, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
+    tressette::{Action, Config, Deal, HAND_SIZE, Seat, Tressette},
 };
 use tables::{NewTable, Table};
-use test_utils::{Claims, TestKey, check_against_server, not_a_uuid, spawn_server, test_store};
+use test_utils::{
+    Claims, TestKey, check_against_server, dealt_table, not_a_uuid, spawn_server, test_store,
+    unshuffled_deal,
+};
 use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue};
 use uuid::Uuid;
 use valkey::AnyTable;
@@ -63,26 +65,6 @@ async fn subscription_as(
 /// call's outcome without reading the stream.
 async fn subscribe(address: SocketAddr, table_id: TableId) -> anyhow::Result<Result<(), Status>> {
     Ok(subscription(address, table_id).await?.map(|_| ()))
-}
-
-/// The unshuffled deck dealt by north.
-fn unshuffled_deal() -> anyhow::Result<Deal> {
-    let mut deck = Deck::italian();
-    let mut hand = || -> anyhow::Result<[TressetteCard; HAND_SIZE]> {
-        deck.draw_n(HAND_SIZE)
-            .context("the deck holds a hand for every seat")?
-            .map(TressetteCard::from)
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|cards: Vec<_>| anyhow!("drew {} cards, not {HAND_SIZE}", cards.len()))
-    };
-    let hands = PerSeat {
-        north: hand()?,
-        east: hand()?,
-        south: hand()?,
-        west: hand()?,
-    };
-    Ok(Deal::new(Seat::North, hands)?)
 }
 
 #[tokio::test]
@@ -129,14 +111,7 @@ fn other_player() -> anyhow::Result<PlayerId> {
 /// Stores a table where other players hold every seat, just after the unshuffled deal, and
 /// returns its id.
 async fn table_without_player() -> anyhow::Result<TableId> {
-    let players = vec![
-        (Seat::North, other_player()?),
-        (Seat::East, other_player()?),
-        (Seat::South, other_player()?),
-        (Seat::West, other_player()?),
-    ];
-    let table = NewTable::<Tressette>::new(Config::default(), players)?;
-    stored(Table::start(table, unshuffled_deal()?)?).await
+    stored(dealt_table()?).await
 }
 
 /// Stores `table` and returns its id.

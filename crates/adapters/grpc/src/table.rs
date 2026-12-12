@@ -18,7 +18,7 @@ use tonic::{
     Request, Response, Status,
     codegen::tokio_stream::{self, Once},
 };
-use valkey::{AnySteps, AnyTable, LoadError, Store};
+use valkey::{AnySteps, AnyTable, AppendError, LoadError, Store};
 
 /// Answers table calls from the tables kept in `store`.
 pub struct Tables {
@@ -92,7 +92,7 @@ impl TableService for Tables {
                 self.store
                     .append(id, step_no, AnySteps::Tressette(steps))
                     .await
-                    .map_err(internal_status)?;
+                    .map_err(append_status)?;
             }
         }
         Ok(Response::new(ActResponse {}))
@@ -158,11 +158,24 @@ fn table_id(id: Option<proto::shuftle::table::v1alpha1::TableId>) -> Result<Tabl
 /// The gRPC status telling the caller what to do about `error`.
 fn act_status<S: fmt::Debug, E: fmt::Display>(error: ActError<S, E>) -> Status {
     match error {
-        ActError::Stale => Status::aborted("the table has moved on: catch up and decide again"),
+        ActError::Stale => stale_status(),
         ActError::NotSeated => not_seated_status(NotSeated),
         ActError::Refused(error) => Status::failed_precondition(error.to_string()),
         ActError::Internal(error) => internal_status(error),
     }
+}
+
+/// The gRPC status telling the caller what to do about `error`.
+fn append_status(error: AppendError) -> Status {
+    match error {
+        AppendError::Conflict => stale_status(),
+        AppendError::Internal(error) => internal_status(error),
+    }
+}
+
+/// The gRPC status telling the caller the table has moved past the step it has seen.
+fn stale_status() -> Status {
+    Status::aborted("the table has moved on: catch up and decide again")
 }
 
 /// The gRPC status telling the caller it holds no seat at the table.
