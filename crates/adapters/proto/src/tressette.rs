@@ -438,7 +438,7 @@ impl TryFrom<View> for wire::View {
             }),
             score: Some(points(view.score())),
             dealer: view.dealer().map(|seat| wire::Seat::from(seat).into()),
-            legal_cards: wire_cards(view.legal_cards()),
+            legal_cards: wire_cards(view.legal_cards().iter().copied()),
             declarable: view
                 .declarable()
                 .iter()

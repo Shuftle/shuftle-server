@@ -9,7 +9,7 @@ use proto::shuftle::table::v1alpha1::{
     ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View, action,
     subscribe_response::Kind, table_service_server::TableService, view::Game,
 };
-use rand::{
+use shuftlib::rand::{
     SeedableRng,
     rngs::{StdRng, SysRng},
 };

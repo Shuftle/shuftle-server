@@ -659,7 +659,6 @@ dependencies = [
  "prost",
  "prost-types",
  "proto",
- "rand",
  "reqwest",
  "semver",
  "serde",
@@ -2011,9 +2010,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shuftlib"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f58c7d6e97555f96bf61c49cab2451d3da0d4ad14975a5be0a7ee04af35f24a"
+checksum = "0cb6445985f2b6f4f81547cf8ef8ac3c1118053952bbabf732e516be3e022df9"
 dependencies = [
  "proptest",
  "rand",
@@ -2173,7 +2172,6 @@ dependencies = [
  "anyhow",
  "identity",
  "proptest",
- "rand",
  "shuftlib",
  "thiserror",
  "uuid",

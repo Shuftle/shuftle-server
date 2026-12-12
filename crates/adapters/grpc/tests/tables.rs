@@ -200,7 +200,7 @@ fn a_seated_player_first_sees_the_table_after_the_deal() -> anyhow::Result<()> {
                 deal.clone(),
             )?;
             let mut session = Session::<Tressette>::new(config);
-            session.resolve_chance_with(deal)?;
+            session.apply_chance(deal)?;
             ensure_first_snapshot(address, table, &session, seat).await
         },
     )
@@ -279,7 +279,7 @@ fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
     check_against_server(file!(), &steps, |address, step_no| async move {
         let deal = unshuffled_deal()?;
         let mut session = Session::<Tressette>::new(Config::default());
-        session.resolve_chance_with(deal.clone())?;
+        session.apply_chance(deal.clone())?;
         let seat = *session
             .status()
             .to_act()
@@ -303,7 +303,7 @@ fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
 /// Whether `seat` may act once `deal` starts a game with `config`.
 fn acts_after(config: Config, deal: &Deal, seat: Seat) -> anyhow::Result<bool> {
     let mut session = Session::<Tressette>::new(config);
-    session.resolve_chance_with(deal.clone())?;
+    session.apply_chance(deal.clone())?;
     Ok(session.status().to_act().contains(&seat))
 }
 

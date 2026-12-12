@@ -268,7 +268,7 @@ fn expected(view: &View) -> ReadView {
         tricks_taken: view.tricks_taken(),
         score: view.score(),
         dealer: view.dealer(),
-        legal_cards: view.legal_cards(),
+        legal_cards: view.legal_cards().to_vec(),
         declarable: view.declarable().to_vec(),
         leads: view.leads().to_vec(),
         declared: view.declared().clone(),
