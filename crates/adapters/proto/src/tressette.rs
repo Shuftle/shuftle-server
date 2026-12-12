@@ -3,10 +3,10 @@
 use anyhow::Context;
 use shuftlib::{
     cards::italian::ItalianCard,
-    engine::{Observation, Status, Step, StepOf},
+    engine::{Notice, Observation, Status, Step, StepOf, UpdateSeenOf},
     tressette::{
-        Action, CompletedTrick, Config, Deal, HAND_SIZE, Outcome, PerSeat, PerTeam, Seat, Team,
-        Tressette, TressetteCard, Trick, View,
+        Action, CompletedTrick, Config, Deal, Event, HAND_SIZE, Outcome, PerSeat, PerTeam, Seat,
+        Team, Tressette, TressetteCard, Trick, View,
         declaration::{
             DeclarableRank, Declaration, DeclarationSeen, Declarations, Visibility, Window,
         },
@@ -552,6 +552,73 @@ impl From<DeclarationSeen> for wire::DeclarationSeen {
                     points: points.into(),
                 })
             }
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl From<UpdateSeenOf<Tressette>> for wire::Update {
+    fn from(update: UpdateSeenOf<Tressette>) -> Self {
+        Self {
+            notice: Some((*update.notice()).into()),
+            events: update.events().iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<Notice<Seat>> for wire::Notice {
+    fn from(notice: Notice<Seat>) -> Self {
+        let kind = match notice {
+            Notice::Chance => wire::notice::Kind::Chance(wire::ChanceNotice {}),
+            Notice::Acted { seat } => wire::notice::Kind::Acted(wire::ActedNotice {
+                seat: wire::Seat::from(seat).into(),
+            }),
+            Notice::Forfeited { seat } => wire::notice::Kind::Forfeit(wire::ForfeitNotice {
+                seat: wire::Seat::from(seat).into(),
+            }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl From<&Event> for wire::Event {
+    fn from(event: &Event) -> Self {
+        use wire::event::Kind;
+        let kind = match event {
+            &Event::HandDealt { dealer } => Kind::HandDealt(wire::HandDealt {
+                dealer: wire::Seat::from(dealer).into(),
+            }),
+            Event::CardsReceived { cards } => Kind::CardsReceived(wire::CardsReceived {
+                cards: wire_cards(*cards),
+            }),
+            &Event::CardPlayed { seat, card } => Kind::CardPlayed(wire::CardPlayed {
+                seat: wire::Seat::from(seat).into(),
+                card: Some(ItalianCard::from(card).into()),
+            }),
+            &Event::Signalled { seat, signal } => Kind::Signalled(wire::Signalled {
+                seat: wire::Seat::from(seat).into(),
+                signal: wire::Signal::from(signal).into(),
+            }),
+            &Event::Declared { seat, declaration } => Kind::Declared(wire::Declared {
+                seat: wire::Seat::from(seat).into(),
+                seen: Some(declaration.into()),
+            }),
+            Event::TrickTaken { trick } => Kind::TrickTaken(wire::TrickTaken {
+                trick: Some(trick.into()),
+            }),
+            &Event::HandScored {
+                points: hand,
+                score,
+            } => Kind::HandScored(wire::HandScored {
+                points: Some(points(hand)),
+                score: Some(points(score)),
+            }),
+            &Event::Forfeited { seat } => Kind::Forfeited(wire::Forfeited {
+                seat: wire::Seat::from(seat).into(),
+            }),
+            &Event::GameWon { winner } => Kind::GameWon(wire::GameWon {
+                winner: wire::Team::from(winner).into(),
+            }),
         };
         Self { kind: Some(kind) }
     }
