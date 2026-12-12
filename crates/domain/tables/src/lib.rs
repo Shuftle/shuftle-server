@@ -148,8 +148,12 @@ impl<G: Game> Table<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`ActError::NotSeated`] when the player holds no seat at this table.
+    /// Returns [`ActError::Stale`] when the player has not seen the last step, and
+    /// [`ActError::NotSeated`] when the player holds no seat at this table.
     pub fn act(&mut self, request: Move<G>) -> Result<Vec<StepOf<G>>, ActError> {
+        if usize::try_from(request.step_no.0).ok() != Some(self.log().len()) {
+            return Err(ActError::Stale);
+        }
         self.seat_of(request.player)
             .map_err(|NotSeated| ActError::NotSeated)?;
         Ok(Vec::new())
@@ -173,6 +177,9 @@ pub struct Move<G: Game> {
 /// Why a move was refused: one variant per thing the caller must do.
 #[derive(Debug, Error)]
 pub enum ActError {
+    /// The table has moved past the last step the player has seen.
+    #[error("the table has moved past the step the player has seen")]
+    Stale,
     /// The player holds no seat at the table.
     #[error("the player holds no seat at this table")]
     NotSeated,

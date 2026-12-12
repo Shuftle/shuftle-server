@@ -141,6 +141,7 @@ fn table_id(id: Option<proto::shuftle::table::v1alpha1::TableId>) -> Result<Tabl
 /// The gRPC status telling the caller what to do about `error`.
 fn act_status(error: ActError) -> Status {
     match error {
+        ActError::Stale => Status::aborted("the table has moved on: catch up and decide again"),
         ActError::NotSeated => not_seated_status(NotSeated),
     }
 }

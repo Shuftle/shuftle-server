@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow, ensure};
 use identity::PlayerId;
+use proptest::prelude::{Strategy, any};
 use proto::shuftle::{
     table::v1alpha1::{
         self as table_wire, ActRequest, Snapshot, SubscribeRequest, SubscribeResponse, TableId,
@@ -273,4 +274,44 @@ async fn acting_at_a_table_without_a_seat_is_permission_denied() -> anyhow::Resu
         "got {result:?}, expected PERMISSION_DENIED"
     );
     Ok(())
+}
+
+#[test]
+fn acting_after_a_step_other_than_the_last_is_aborted() -> anyhow::Result<()> {
+    let after_the_deal = 1;
+    let steps = any::<u64>().prop_filter("not the last step", move |&step_no| {
+        step_no != after_the_deal
+    });
+    check_against_server(file!(), &steps, |address, step_no| async move {
+        let deal = unshuffled_deal()?;
+        let mut session = Session::<Tressette>::new(Config::default());
+        session.resolve_chance_with(deal.clone())?;
+        let seat = *session
+            .status()
+            .to_act()
+            .first()
+            .context("a seat acts after the deal")?;
+        let card = deal.hands()[seat][0];
+        let table = Table::start(
+            NewTable::<Tressette>::new(Config::default(), seating(seat)?)?,
+            deal,
+        )?;
+        let id = test_store()
+            .await?
+            .create_table(AnyTable::Tressette(table))
+            .await?;
+        let table_id = TableId {
+            value: id.to_string(),
+        };
+
+        let result = act(address, table_id, step_no, Action::Play(card)).await?;
+
+        ensure!(
+            result
+                .as_ref()
+                .is_err_and(|status| status.code() == Code::Aborted),
+            "got {result:?}, expected ABORTED"
+        );
+        Ok(())
+    })
 }
