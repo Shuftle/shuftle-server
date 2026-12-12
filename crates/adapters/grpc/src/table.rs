@@ -14,7 +14,7 @@ use tonic::{
     Request, Response, Status,
     codegen::tokio_stream::{self, Once},
 };
-use valkey::{AnyTable, LoadError, Store};
+use valkey::{AnySteps, AnyTable, LoadError, Store};
 
 /// Answers table calls from the tables kept in `store`.
 pub struct Tables {
@@ -71,13 +71,18 @@ impl TableService for Tables {
                 let action = action
                     .try_into()
                     .map_err(|_| Status::invalid_argument("action is not a tressette action"))?;
-                table
+                let step_no = StepNo(request.step_no);
+                let steps = table
                     .act(Move {
                         player,
-                        step_no: StepNo(request.step_no),
+                        step_no,
                         action,
                     })
                     .map_err(act_status)?;
+                self.store
+                    .append(id, step_no, AnySteps::Tressette(steps))
+                    .await
+                    .map_err(internal_status)?;
             }
         }
         Ok(Response::new(ActResponse {}))

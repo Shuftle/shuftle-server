@@ -159,6 +159,7 @@ impl<G: Game> Table<G> {
         let seat = self
             .seat_of(request.player)
             .map_err(|NotSeated| ActError::NotSeated)?;
+        let before = self.log().len();
         self.session
             .act(seat, request.action)
             .map_err(|error| match error {
@@ -167,7 +168,7 @@ impl<G: Game> Table<G> {
                 )),
                 error => ActError::Refused(error),
             })?;
-        Ok(Vec::new())
+        Ok(self.log()[before..].to_vec())
     }
 }
 

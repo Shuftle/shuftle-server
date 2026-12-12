@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow, ensure};
 use identity::PlayerId;
-use proptest::prelude::{Strategy, any};
+use proptest::{
+    prelude::{Strategy, any},
+    sample::Index,
+};
 use proto::shuftle::{
     table::v1alpha1::{
         self as table_wire, ActRequest, Snapshot, SubscribeRequest, SubscribeResponse, TableId,
@@ -14,7 +17,7 @@ use proto::shuftle::{
 };
 use shuftlib::{
     cards::deck::Deck,
-    engine::Session,
+    engine::{self, Observation, Session},
     testing::{config_strategy, deal_strategy, played_session_strategy, seat_strategy},
     tressette::{Action, Config, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
 };
@@ -123,15 +126,29 @@ async fn table_without_player() -> anyhow::Result<TableId> {
         (Seat::West, other_player()?),
     ];
     let table = NewTable::<Tressette>::new(Config::default(), players)?;
+    stored(Table::start(table, unshuffled_deal()?)?).await
+}
+
+/// Stores `table` and returns its id.
+async fn stored(table: Table<Tressette>) -> anyhow::Result<TableId> {
     let id = test_store()
         .await?
-        .create_table(AnyTable::Tressette(Table::start(
-            table,
-            unshuffled_deal()?,
-        )?))
+        .create_table(AnyTable::Tressette(table))
         .await?;
     Ok(TableId {
         value: id.to_string(),
+    })
+}
+
+/// The snapshot of `session` as `seat` sees it.
+fn snapshot(session: &Session<Tressette>, seat: Seat) -> anyhow::Result<SubscribeResponse> {
+    Ok(SubscribeResponse {
+        kind: Some(Kind::Snapshot(Box::new(Snapshot {
+            step_no: u64::try_from(session.log().len())?,
+            view: Some(View {
+                game: Some(Game::Tressette(session.observe(seat).try_into()?)),
+            }),
+        }))),
     })
 }
 
@@ -174,28 +191,10 @@ async fn ensure_first_snapshot(
     session: &Session<Tressette>,
     seat: Seat,
 ) -> anyhow::Result<()> {
-    let id = test_store()
-        .await?
-        .create_table(AnyTable::Tressette(table))
-        .await?;
-    let expected = SubscribeResponse {
-        kind: Some(Kind::Snapshot(Box::new(Snapshot {
-            step_no: u64::try_from(session.log().len())?,
-            view: Some(View {
-                game: Some(Game::Tressette(session.observe(seat).try_into()?)),
-            }),
-        }))),
-    };
+    let table_id = stored(table).await?;
+    let expected = snapshot(session, seat)?;
 
-    let first = subscription(
-        address,
-        TableId {
-            value: id.to_string(),
-        },
-    )
-    .await??
-    .message()
-    .await?;
+    let first = subscription(address, table_id).await??.message().await?;
 
     ensure!(
         first.as_ref() == Some(&expected),
@@ -279,14 +278,11 @@ async fn acting_at_a_table_without_a_seat_is_permission_denied() -> anyhow::Resu
 /// Stores a table playing with `config`, just after `deal`, where `PLAYER` holds `seat` and other
 /// players the rest, and returns its id.
 async fn table_with_player(config: Config, deal: Deal, seat: Seat) -> anyhow::Result<TableId> {
-    let table = Table::start(NewTable::<Tressette>::new(config, seating(seat)?)?, deal)?;
-    let id = test_store()
-        .await?
-        .create_table(AnyTable::Tressette(table))
-        .await?;
-    Ok(TableId {
-        value: id.to_string(),
-    })
+    stored(Table::start(
+        NewTable::<Tressette>::new(config, seating(seat)?)?,
+        deal,
+    )?)
+    .await
 }
 
 #[test]
@@ -347,6 +343,52 @@ fn acting_out_of_turn_is_a_failed_precondition() -> anyhow::Result<()> {
                     .as_ref()
                     .is_err_and(|status| status.code() == Code::FailedPrecondition),
                 "got {result:?}, expected FAILED_PRECONDITION"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// A game in progress, the seat whose turn it is, a legal action for it that does not end the
+/// hand, and the game after that action.
+fn legal_turn_strategy()
+-> impl Strategy<Value = (Session<Tressette>, Seat, Action, Session<Tressette>)> {
+    (played_session_strategy(), any::<Index>()).prop_filter_map(
+        "a legal turn that does not end the hand",
+        |(session, index)| {
+            let seat = *session.status().to_act().first()?;
+            let legal = session.observe(seat).legal_actions();
+            let action = *legal.get(index.index(legal.len()))?;
+            let mut after = session.clone();
+            after.act(seat, action).ok()?;
+            (after.status() != engine::Status::Chance).then_some((session, seat, action, after))
+        },
+    )
+}
+
+#[test]
+fn a_legal_action_shows_in_the_next_snapshot() -> anyhow::Result<()> {
+    check_against_server(
+        file!(),
+        &legal_turn_strategy(),
+        |address, (session, seat, action, after)| async move {
+            let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
+            let table = Table::replay(table, session.log().to_vec())?;
+            let table_id = stored(table).await?;
+            let expected = snapshot(&after, seat)?;
+
+            act(
+                address,
+                table_id.clone(),
+                u64::try_from(session.log().len())?,
+                action,
+            )
+            .await??;
+            let next = subscription(address, table_id).await??.message().await?;
+
+            ensure!(
+                next.as_ref() == Some(&expected),
+                "got {next:?}, expected {expected:?}"
             );
             Ok(())
         },

@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use anyhow::{Context, bail};
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
-use redis::{Client, aio::ConnectionManager, streams::StreamRangeReply};
+use redis::{Client, Pipeline, aio::ConnectionManager, streams::StreamRangeReply};
 use shuftlib::{
     engine::StepOf,
     tressette::{self, Seat, Tressette},
 };
-use tables::{NewTable, Table, TableId};
+use tables::{NewTable, StepNo, Table, TableId};
 use thiserror::Error;
 use url::Url;
 
@@ -44,7 +44,7 @@ impl Store {
     /// Returns the error that kept Valkey from storing the table.
     pub async fn create_table(&self, table: AnyTable) -> anyhow::Result<TableId> {
         let id = TableId::random();
-        let (game, seats, steps) = match &table {
+        let (game, seats, records) = match &table {
             AnyTable::Tressette(table) => (
                 Game::Tressette((*table.config()).into()),
                 table
@@ -55,9 +55,8 @@ impl Store {
                 table
                     .log()
                     .iter()
-                    .map(|step| wire::StepRecord {
-                        game: Some(wire::step_record::Game::Tressette(step.clone().into())),
-                    })
+                    .cloned()
+                    .map(tressette_record)
                     .collect::<Vec<_>>(),
             ),
         };
@@ -71,19 +70,32 @@ impl Store {
             .ignore()
             .hset_multiple(seats_key(id), &seats)
             .ignore();
-        for (index, step) in steps.iter().enumerate() {
-            pipe.xadd(
-                steps_key(id),
-                format!("{}-0", index + 1),
-                &[(STEP_FIELD, step.encode_to_vec())],
-            )
-            .ignore();
-        }
+        add_steps(&mut pipe, id, StepNo(0), &records);
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
             .with_context(|| format!("storing table {id}"))?;
         Ok(id)
+    }
+
+    /// Appends `steps` to the table `id`, right after step `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from storing the steps.
+    pub async fn append(&self, id: TableId, after: StepNo, steps: AnySteps) -> anyhow::Result<()> {
+        let records = match steps {
+            AnySteps::Tressette(steps) => {
+                steps.into_iter().map(tressette_record).collect::<Vec<_>>()
+            }
+        };
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        add_steps(&mut pipe, id, after, &records);
+        let mut connection = self.connection.clone();
+        pipe.query_async::<()>(&mut connection)
+            .await
+            .with_context(|| format!("appending to table {id}"))
     }
 
     /// Loads the table `id`.
@@ -223,8 +235,33 @@ pub enum LoadError {
     Internal(#[source] anyhow::Error),
 }
 
+/// Steps taken at a table, in any game the server plays.
+pub enum AnySteps {
+    /// Steps of a game of tressette.
+    Tressette(Vec<StepOf<Tressette>>),
+}
+
 /// A table in play, in any game the server plays.
 pub enum AnyTable {
     /// A game of tressette.
     Tressette(Table<Tressette>),
+}
+
+/// Adds to `pipe` the commands appending `records` to the table `id`, right after step `after`.
+fn add_steps(pipe: &mut Pipeline, id: TableId, after: StepNo, records: &[wire::StepRecord]) {
+    for (step_no, record) in (after.0 + 1..).zip(records) {
+        pipe.xadd(
+            steps_key(id),
+            format!("{step_no}-0"),
+            &[(STEP_FIELD, record.encode_to_vec())],
+        )
+        .ignore();
+    }
+}
+
+/// How the tressette `step` is stored.
+fn tressette_record(step: StepOf<Tressette>) -> wire::StepRecord {
+    wire::StepRecord {
+        game: Some(wire::step_record::Game::Tressette(step.into())),
+    }
 }
