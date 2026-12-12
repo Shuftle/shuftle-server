@@ -143,6 +143,39 @@ impl<G: Game> Table<G> {
             .map(|&(seat, _)| seat)
             .ok_or(NotSeated)
     }
+
+    /// Takes `request.action` for `request.player`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActError::NotSeated`] when the player holds no seat at this table.
+    pub fn act(&mut self, request: Move<G>) -> Result<Vec<StepOf<G>>, ActError> {
+        self.seat_of(request.player)
+            .map_err(|NotSeated| ActError::NotSeated)?;
+        Ok(Vec::new())
+    }
+}
+
+/// The number of a step: the count of steps taken up to and including it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepNo(pub u64);
+
+/// A player's request to act at a table.
+pub struct Move<G: Game> {
+    /// Who asks to act.
+    pub player: PlayerId,
+    /// The last step the player has seen.
+    pub step_no: StepNo,
+    /// The action to take.
+    pub action: G::Action,
+}
+
+/// Why a move was refused: one variant per thing the caller must do.
+#[derive(Debug, Error)]
+pub enum ActError {
+    /// The player holds no seat at the table.
+    #[error("the player holds no seat at this table")]
+    NotSeated,
 }
 
 /// The player holds no seat at the table.

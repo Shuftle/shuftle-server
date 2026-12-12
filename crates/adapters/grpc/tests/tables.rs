@@ -4,15 +4,18 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow, ensure};
 use identity::PlayerId;
-use proto::shuftle::table::v1alpha1::{
-    Snapshot, SubscribeRequest, SubscribeResponse, TableId, View, subscribe_response::Kind,
-    table_service_client::TableServiceClient, view::Game,
+use proto::shuftle::{
+    table::v1alpha1::{
+        self as table_wire, ActRequest, Snapshot, SubscribeRequest, SubscribeResponse, TableId,
+        View, subscribe_response::Kind, table_service_client::TableServiceClient, view::Game,
+    },
+    tressette::v1alpha1 as tressette_wire,
 };
 use shuftlib::{
     cards::deck::Deck,
     engine::Session,
     testing::{config_strategy, deal_strategy, played_session_strategy, seat_strategy},
-    tressette::{Config, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
+    tressette::{Action, Config, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
 };
 use tables::{NewTable, Table};
 use test_utils::{Claims, TestKey, check_against_server, not_a_uuid, spawn_server, test_store};
@@ -109,8 +112,9 @@ fn other_player() -> anyhow::Result<PlayerId> {
     Ok(Uuid::new_v4().to_string().parse()?)
 }
 
-#[tokio::test]
-async fn subscribing_to_a_table_without_a_seat_is_permission_denied() -> anyhow::Result<()> {
+/// Stores a table where other players hold every seat, just after the unshuffled deal, and
+/// returns its id.
+async fn table_without_player() -> anyhow::Result<TableId> {
     let players = vec![
         (Seat::North, other_player()?),
         (Seat::East, other_player()?),
@@ -125,15 +129,17 @@ async fn subscribing_to_a_table_without_a_seat_is_permission_denied() -> anyhow:
             unshuffled_deal()?,
         )?))
         .await?;
+    Ok(TableId {
+        value: id.to_string(),
+    })
+}
+
+#[tokio::test]
+async fn subscribing_to_a_table_without_a_seat_is_permission_denied() -> anyhow::Result<()> {
+    let table_id = table_without_player().await?;
     let address = spawn_server().await?;
 
-    let result = subscribe(
-        address,
-        TableId {
-            value: id.to_string(),
-        },
-    )
-    .await?;
+    let result = subscribe(address, table_id).await?;
 
     ensure!(
         result
@@ -223,4 +229,48 @@ fn a_seated_player_first_sees_the_table_after_every_step_so_far() -> anyhow::Res
         let table = Table::replay(table, session.log().to_vec())?;
         ensure_first_snapshot(address, table, &session, seat).await
     })
+}
+
+/// Asks the server at `address`, as `PLAYER`, to take `action` at `table_id` after step `step_no`,
+/// returning the call's outcome.
+async fn act(
+    address: SocketAddr,
+    table_id: TableId,
+    step_no: u64,
+    action: Action,
+) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
+    let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
+    let mut request = Request::new(ActRequest {
+        table_id: Some(table_id),
+        step_no,
+        action: Some(table_wire::Action {
+            game: Some(table_wire::action::Game::Tressette(
+                tressette_wire::Action::from(action),
+            )),
+        }),
+    });
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}"))?,
+    );
+    Ok(client.act(request).await.map(|_| ()))
+}
+
+#[tokio::test]
+async fn acting_at_a_table_without_a_seat_is_permission_denied() -> anyhow::Result<()> {
+    let table_id = table_without_player().await?;
+    let after_the_deal = 1;
+    let card = unshuffled_deal()?.hands().north[0];
+    let address = spawn_server().await?;
+
+    let result = act(address, table_id, after_the_deal, Action::Play(card)).await?;
+
+    ensure!(
+        result
+            .as_ref()
+            .is_err_and(|status| status.code() == Code::PermissionDenied),
+        "got {result:?}, expected PERMISSION_DENIED"
+    );
+    Ok(())
 }
