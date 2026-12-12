@@ -9,6 +9,10 @@ use proto::shuftle::table::v1alpha1::{
     ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View, action,
     subscribe_response::Kind, table_service_server::TableService, view::Game,
 };
+use rand::{
+    SeedableRng,
+    rngs::{StdRng, SysRng},
+};
 use tables::{ActError, Move, NotSeated, StepNo, TableId};
 use tonic::{
     Request, Response, Status,
@@ -72,12 +76,18 @@ impl TableService for Tables {
                     .try_into()
                     .map_err(|_| Status::invalid_argument("action is not a tressette action"))?;
                 let step_no = StepNo(request.step_no);
+                let mut rng = StdRng::try_from_rng(&mut SysRng)
+                    .context("seeding a generator from the system")
+                    .map_err(internal_status)?;
                 let steps = table
-                    .act(Move {
-                        player,
-                        step_no,
-                        action,
-                    })
+                    .act(
+                        Move {
+                            player,
+                            step_no,
+                            action,
+                        },
+                        &mut rng,
+                    )
                     .map_err(act_status)?;
                 self.store
                     .append(id, step_no, AnySteps::Tressette(steps))

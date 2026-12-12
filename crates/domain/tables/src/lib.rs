@@ -4,7 +4,8 @@ use std::{fmt, str::FromStr};
 
 use anyhow::anyhow;
 use identity::PlayerId;
-use shuftlib::engine::{self, ChanceError, Game, ReplayErrorOf, Session, StepOf};
+use rand::Rng;
+use shuftlib::engine::{self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -145,14 +146,19 @@ impl<G: Game> Table<G> {
             .ok_or(NotSeated)
     }
 
-    /// Takes `request.action` for `request.player`.
+    /// Takes `request.action` for `request.player`, then draws from `rng` every chance outcome the
+    /// game waits for, such as the next deal. Returns the steps taken.
     ///
     /// # Errors
     ///
     /// Returns [`ActError::Stale`] when the player has not seen the last step,
     /// [`ActError::NotSeated`] when the player holds no seat at this table, and
     /// [`ActError::Refused`] when the game does not accept the action.
-    pub fn act(&mut self, request: Move<G>) -> Result<Vec<StepOf<G>>, ActErrorOf<G>> {
+    pub fn act(
+        &mut self,
+        request: Move<G>,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<StepOf<G>>, ActErrorOf<G>> {
         if usize::try_from(request.step_no.0).ok() != Some(self.log().len()) {
             return Err(ActError::Stale);
         }
@@ -168,6 +174,14 @@ impl<G: Game> Table<G> {
                 )),
                 error => ActError::Refused(error),
             })?;
+        while matches!(self.session.status(), Status::Chance) {
+            self.session.resolve_chance(rng).map_err(|error| {
+                ActError::Internal(anyhow!(
+                    "the game waits for a chance outcome, so drawing one should succeed, but \
+                     {error}. This is a bug."
+                ))
+            })?;
+        }
         Ok(self.log()[before..].to_vec())
     }
 }
@@ -199,7 +213,7 @@ pub enum ActError<S: fmt::Debug, E> {
     /// The game does not accept the action.
     #[error("the game does not accept the action")]
     Refused(#[source] engine::ActError<S, E>),
-    /// The table is in a state the server should never store.
+    /// The table is in a state the server should never store, or a chance outcome failed.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),
 }

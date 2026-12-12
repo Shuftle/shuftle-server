@@ -63,6 +63,8 @@ url = { version = "2", features = ["serde"] }
 
 # Game rules.
 shuftlib = "0.7"
+# Chance outcomes such as deals, in the version shuftlib uses.
+rand = { version = "0.10", default-features = false }
 
 # Live state.
 redis = { version = "1", features = ["tokio-comp", "connection-manager", "streams"] }

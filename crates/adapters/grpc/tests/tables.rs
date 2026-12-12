@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use identity::PlayerId;
 use proptest::{
     prelude::{Strategy, any},
@@ -36,7 +36,17 @@ async fn subscription(
     address: SocketAddr,
     table_id: TableId,
 ) -> anyhow::Result<Result<Streaming<SubscribeResponse>, Status>> {
-    let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
+    subscription_as(address, PLAYER, table_id).await
+}
+
+/// Subscribes to `table_id` from the start on the server at `address`, as `player`, returning the
+/// stream or the status refusing it.
+async fn subscription_as(
+    address: SocketAddr,
+    player: &str,
+    table_id: TableId,
+) -> anyhow::Result<Result<Streaming<SubscribeResponse>, Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
     let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
     let mut request = Request::new(SubscribeRequest {
         table_id: Some(table_id),
@@ -349,6 +359,17 @@ fn acting_out_of_turn_is_a_failed_precondition() -> anyhow::Result<()> {
     )
 }
 
+/// The seat whose turn it is in `session`, the legal action `index` picks for it, and the game
+/// after that action; `None` when no seat may act.
+fn turn(session: &Session<Tressette>, index: Index) -> Option<(Seat, Action, Session<Tressette>)> {
+    let seat = *session.status().to_act().first()?;
+    let legal = session.observe(seat).legal_actions();
+    let action = *legal.get(index.index(legal.len()))?;
+    let mut after = session.clone();
+    after.act(seat, action).ok()?;
+    Some((seat, action, after))
+}
+
 /// A game in progress, the seat whose turn it is, a legal action for it that does not end the
 /// hand, and the game after that action.
 fn legal_turn_strategy()
@@ -356,11 +377,7 @@ fn legal_turn_strategy()
     (played_session_strategy(), any::<Index>()).prop_filter_map(
         "a legal turn that does not end the hand",
         |(session, index)| {
-            let seat = *session.status().to_act().first()?;
-            let legal = session.observe(seat).legal_actions();
-            let action = *legal.get(index.index(legal.len()))?;
-            let mut after = session.clone();
-            after.act(seat, action).ok()?;
+            let (seat, action, after) = turn(&session, index)?;
             (after.status() != engine::Status::Chance).then_some((session, seat, action, after))
         },
     )
@@ -390,6 +407,65 @@ fn a_legal_action_shows_in_the_next_snapshot() -> anyhow::Result<()> {
                 next.as_ref() == Some(&expected),
                 "got {next:?}, expected {expected:?}"
             );
+            Ok(())
+        },
+    )
+}
+
+/// A game in progress where the seat whose turn it is can end the hand, without ending the game,
+/// with the action it takes to do so.
+fn hand_ending_turn_strategy() -> impl Strategy<Value = (Session<Tressette>, Seat, Action)> {
+    (played_session_strategy(), any::<Index>()).prop_filter_map(
+        "a hand that ends without ending the game",
+        |(mut session, index)| {
+            loop {
+                let (seat, action, after) = turn(&session, index)?;
+                match after.status() {
+                    engine::Status::Chance => return Some((session, seat, action)),
+                    engine::Status::ToAct(_) => session = after,
+                    engine::Status::Over(_) => return None,
+                }
+            }
+        },
+    )
+}
+
+#[test]
+fn ending_a_hand_deals_the_next() -> anyhow::Result<()> {
+    check_against_server(
+        file!(),
+        &hand_ending_turn_strategy(),
+        |address, (session, seat, action)| async move {
+            let players = seating(seat)?;
+            let table = NewTable::<Tressette>::new(*session.config(), players.clone())?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let before = u64::try_from(session.log().len())?;
+            let after_the_deal = before + 2;
+
+            act(address, table_id.clone(), before, action).await??;
+
+            for (held, player) in players {
+                let first = subscription_as(address, &player.to_string(), table_id.clone())
+                    .await??
+                    .message()
+                    .await?;
+                let Some(SubscribeResponse {
+                    kind: Some(Kind::Snapshot(snapshot)),
+                }) = first
+                else {
+                    bail!("{held:?} got {first:?}, expected a snapshot");
+                };
+                let Some(View {
+                    game: Some(Game::Tressette(view)),
+                }) = &snapshot.view
+                else {
+                    bail!("{held:?} got {snapshot:?}, expected a tressette view");
+                };
+                ensure!(
+                    snapshot.step_no == after_the_deal && view.hand.len() == HAND_SIZE,
+                    "{held:?} got {snapshot:?}, expected step {after_the_deal} and a full hand"
+                );
+            }
             Ok(())
         },
     )
