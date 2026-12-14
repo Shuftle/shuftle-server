@@ -5,11 +5,15 @@ pub mod config;
 mod matchmaking;
 mod table;
 
+#[cfg(feature = "testing")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use auth::AuthLayer;
 use config::{Auth, Cors};
+#[cfg(feature = "testing")]
+use fail_parallel::FailPointRegistry;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use matchmaking::Matchmaking;
 use proto::{
@@ -66,6 +70,39 @@ pub async fn serve(
     store: Store,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
+    let tables = Tables {
+        store,
+        #[cfg(feature = "testing")]
+        failpoints: Arc::new(FailPointRegistry::new()),
+    };
+    serve_tables(listener, cors, auth, tables, shutdown).await
+}
+
+/// Serves like [`serve`], pausing at the fail points configured in `failpoints`.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from starting or stopped it.
+#[cfg(feature = "testing")]
+pub async fn serve_with_failpoints(
+    listener: TcpListener,
+    cors: Cors,
+    auth: Auth,
+    store: Store,
+    failpoints: Arc<FailPointRegistry>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> anyhow::Result<()> {
+    serve_tables(listener, cors, auth, Tables { store, failpoints }, shutdown).await
+}
+
+/// Serves like [`serve`], answering table calls with `tables`.
+async fn serve_tables(
+    listener: TcpListener,
+    cors: Cors,
+    auth: Auth,
+    tables: Tables,
+    shutdown: impl Future<Output = ()> + Send,
+) -> anyhow::Result<()> {
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -73,7 +110,7 @@ pub async fn serve(
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
         .add_service(VersionServiceServer::new(Version))
         .add_service(MatchmakingServiceServer::new(Matchmaking))
-        .add_service(TableServiceServer::new(Tables { store }));
+        .add_service(TableServiceServer::new(tables));
     #[cfg(feature = "dev")]
     let router = router.add_service(
         tonic_reflection::server::Builder::configure()
@@ -132,4 +169,11 @@ impl VersionService for Version {
             version: Some(version),
         }))
     }
+}
+
+/// Names of the fail points tests can pause the server at.
+#[cfg(feature = "testing")]
+pub mod test_utils {
+    /// In Act, after the table decided on the move and before the steps are saved.
+    pub const ACT_BEFORE_SAVE: &str = "act-before-save";
 }

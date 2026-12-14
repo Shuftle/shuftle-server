@@ -1,8 +1,12 @@
 //! Tables: seated players follow and play their games.
 
+#[cfg(feature = "testing")]
+use std::sync::Arc;
 use std::{fmt, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
+#[cfg(feature = "testing")]
+use fail_parallel::FailPointRegistry;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
     ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
@@ -35,6 +39,9 @@ const SUBSCRIBER_BUFFER: usize = 16;
 pub struct Tables {
     /// Where the tables are kept.
     pub store: Store,
+    /// The fail points tests can pause these calls at.
+    #[cfg(feature = "testing")]
+    pub failpoints: Arc<FailPointRegistry>,
 }
 
 #[tonic::async_trait]
@@ -98,34 +105,15 @@ impl TableService for Tables {
             .ok_or_else(|| Status::invalid_argument("action is missing"))?
             .game
             .ok_or_else(|| Status::invalid_argument("action names no game"))?;
-        match self.store.load_table(id).await.map_err(load_status)? {
-            AnyTable::Tressette(mut table) => {
-                let action::Game::Tressette(action) = action;
-                let action = action
-                    .try_into()
-                    .map_err(|_| Status::invalid_argument("action is not a tressette action"))?;
-                let step_no = StepNo(request.step_no);
-                let mut rng = StdRng::try_from_rng(&mut SysRng)
-                    .context("seeding a generator from the system")
-                    .map_err(internal_status)?;
-                let acted = table
-                    .act(
-                        Move {
-                            player,
-                            step_no,
-                            action,
-                        },
-                        &mut rng,
-                    )
-                    .map_err(act_status)?;
-                match acted {
-                    Acted::Taken(steps) => self
-                        .store
-                        .append(id, step_no, AnySteps::Tressette(steps))
-                        .await
-                        .map_err(append_status)?,
-                    Acted::AlreadyTaken => {}
-                }
+        let step_no = StepNo(request.step_no);
+        if let Attempt::Overtaken = self.attempt(id, player, step_no, action).await? {
+            // The reloaded table is past `step_no`, so the second answer is final.
+            if let Attempt::Overtaken = self.attempt(id, player, step_no, action).await? {
+                return Err(internal_status(anyhow!(
+                    "a table past step {} should refuse or recognise the move without saving. \
+                     This is a bug.",
+                    step_no.0
+                )));
             }
         }
         Ok(Response::new(ActResponse {}))
@@ -145,6 +133,67 @@ impl TableService for Tables {
         Err(Status::unimplemented(
             "ListActiveTables is not implemented yet",
         ))
+    }
+}
+
+/// What one attempt at a move came to.
+enum Attempt {
+    /// The table took the move, now or in an earlier request.
+    Done,
+    /// Another request saved steps after the table was loaded, so nothing was saved.
+    Overtaken,
+}
+
+impl Tables {
+    /// Loads the table `id`, takes `action` for `player` after `step_no` and saves the steps
+    /// taken.
+    async fn attempt(
+        &self,
+        id: TableId,
+        player: PlayerId,
+        step_no: StepNo,
+        action: action::Game,
+    ) -> Result<Attempt, Status> {
+        match self.store.load_table(id).await.map_err(load_status)? {
+            AnyTable::Tressette(mut table) => {
+                let action::Game::Tressette(action) = action;
+                let action = action
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("action is not a tressette action"))?;
+                let mut rng = StdRng::try_from_rng(&mut SysRng)
+                    .context("seeding a generator from the system")
+                    .map_err(internal_status)?;
+                let acted = table
+                    .act(
+                        Move {
+                            player,
+                            step_no,
+                            action,
+                        },
+                        &mut rng,
+                    )
+                    .map_err(act_status)?;
+                #[cfg(feature = "testing")]
+                fail_parallel::fail_point_async!(
+                    Arc::clone(&self.failpoints),
+                    crate::test_utils::ACT_BEFORE_SAVE
+                );
+                match acted {
+                    Acted::Taken(steps) => {
+                        match self
+                            .store
+                            .append(id, step_no, AnySteps::Tressette(steps))
+                            .await
+                        {
+                            Ok(()) => Ok(Attempt::Done),
+                            Err(AppendError::Conflict) => Ok(Attempt::Overtaken),
+                            Err(AppendError::Internal(error)) => Err(internal_status(error)),
+                        }
+                    }
+                    Acted::AlreadyTaken => Ok(Attempt::Done),
+                }
+            }
+        }
     }
 }
 
@@ -285,14 +334,6 @@ fn act_status<S: fmt::Debug, E: fmt::Display>(error: ActError<S, E>) -> Status {
         ActError::NotSeated => not_seated_status(NotSeated),
         ActError::Refused(error) => Status::failed_precondition(error.to_string()),
         ActError::Internal(error) => internal_status(error),
-    }
-}
-
-/// The gRPC status telling the caller what to do about `error`.
-fn append_status(error: AppendError) -> Status {
-    match error {
-        AppendError::Conflict => stale_status(),
-        AppendError::Internal(error) => internal_status(error),
     }
 }
 

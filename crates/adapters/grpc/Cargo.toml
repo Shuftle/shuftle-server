@@ -34,16 +34,19 @@ tower-service.workspace = true
 valkey.workspace = true
 tonic-reflection = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
+fail-parallel = { workspace = true, optional = true }
 url.workspace = true
 
 [features]
 # Development only: gRPC reflection for tools such as grpcurl, and HTTP/1.1 for browsers reaching
 # the server without TLS. Never in release builds.
 dev = ["dep:tonic-reflection"]
-# Property-test strategies for this crate's types, for its own tests.
-testing = ["dep:proptest"]
+# Test support: property-test strategies for this crate's types, and fail points that tests
+# can pause the server at.
+testing = ["dep:proptest", "dep:fail-parallel"]
 
 [dev-dependencies]
+fail-parallel.workspace = true
 proto = { workspace = true, features = ["client"] }
 grpc = { workspace = true, features = ["testing"] }
 semver.workspace = true

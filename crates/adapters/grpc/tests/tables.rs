@@ -1,8 +1,10 @@
 //! Tables: seated players follow their games.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail, ensure};
+use fail_parallel::FailPointRegistry;
+use grpc::test_utils::ACT_BEFORE_SAVE;
 use identity::PlayerId;
 use proptest::{
     prelude::{Strategy, any},
@@ -23,7 +25,7 @@ use shuftlib::{
 use tables::{NewTable, Table};
 use test_utils::{
     Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
-    spawn_server, test_store, unshuffled_deal,
+    spawn_server, spawn_server_with_failpoints, test_store, unshuffled_deal,
 };
 use tokio::time::{Instant, sleep, timeout};
 use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue};
@@ -470,6 +472,46 @@ fn a_different_move_from_a_step_already_moved_past_is_aborted() -> anyhow::Resul
             Ok(())
         },
     )
+}
+
+#[tokio::test]
+async fn a_retry_racing_the_original_move_succeeds() -> anyhow::Result<()> {
+    let deal = unshuffled_deal()?;
+    let mut session = Session::<Tressette>::new(Config::default());
+    session.apply_chance(deal.clone())?;
+    let seat = *session
+        .status()
+        .to_act()
+        .first()
+        .context("a seat acts after the deal")?;
+    let action = *session
+        .observe(seat)
+        .legal_actions()
+        .first()
+        .context("the seat to act has a legal move")?;
+    let table_id = table_with_player(Config::default(), deal, seat).await?;
+    let failpoints = Arc::new(FailPointRegistry::new());
+    fail_parallel::cfg(Arc::clone(&failpoints), ACT_BEFORE_SAVE, "1*pause")
+        .map_err(anyhow::Error::msg)?;
+    let address = spawn_server_with_failpoints(Arc::clone(&failpoints)).await?;
+    let after_the_deal = 1;
+    let mut original = Box::pin(act(address, table_id.clone(), after_the_deal, action));
+    let mut retry = Box::pin(act(address, table_id, after_the_deal, action));
+
+    let (unpaused, paused) = timeout(STEP_WAIT, async {
+        tokio::select! {
+            result = &mut original => (result, retry),
+            result = &mut retry => (result, original),
+        }
+    })
+    .await?;
+    unpaused??;
+    fail_parallel::cfg(Arc::clone(&failpoints), ACT_BEFORE_SAVE, "off")
+        .map_err(anyhow::Error::msg)?;
+    let result = timeout(STEP_WAIT, paused).await??;
+
+    ensure!(result.is_ok(), "got {result:?}, expected OK");
+    Ok(())
 }
 
 /// A game in progress where the seat whose turn it is can end the hand, without ending the game,
