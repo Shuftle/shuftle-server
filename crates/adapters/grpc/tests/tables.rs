@@ -440,6 +440,38 @@ fn retrying_a_move_the_table_took_succeeds() -> anyhow::Result<()> {
     )
 }
 
+#[test]
+fn a_different_move_from_a_step_already_moved_past_is_aborted() -> anyhow::Result<()> {
+    let cases = (played_session_strategy(), any::<Index>(), any::<Index>()).prop_filter_map(
+        "a seat whose turn it is, with two different legal moves",
+        |(session, first, second)| {
+            let (seat, taken, _) = turn(&session, first)?;
+            let (_, other, _) = turn(&session, second)?;
+            (other != taken).then_some((session, seat, taken, other))
+        },
+    );
+    check_against_server(
+        file!(),
+        &cases,
+        |address, (session, seat, taken, other)| async move {
+            let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let step_no = u64::try_from(session.log().len())?;
+            act(address, table_id.clone(), step_no, taken).await??;
+
+            let result = act(address, table_id, step_no, other).await?;
+
+            ensure!(
+                result
+                    .as_ref()
+                    .is_err_and(|status| status.code() == Code::Aborted),
+                "got {result:?}, expected ABORTED"
+            );
+            Ok(())
+        },
+    )
+}
+
 /// A game in progress where the seat whose turn it is can end the hand, without ending the game,
 /// with the action it takes to do so.
 fn hand_ending_turn_strategy() -> impl Strategy<Value = (Session<Tressette>, Seat, Action)> {
