@@ -39,6 +39,7 @@ use proptest::{
     strategy::Strategy,
     test_runner::{Config, TestCaseError, TestRunner},
 };
+use redis::{AsyncCommands, aio::MultiplexedConnection};
 use serde::{Deserialize, Serialize};
 use shuftlib::{
     cards::deck::Deck,
@@ -120,13 +121,86 @@ struct TestConfig {
 /// Returns the error that kept the file from being read or the connection from opening; run
 /// `scripts/db.sh start` first.
 pub async fn test_store() -> anyhow::Result<Store> {
+    Store::connect(&test_valkey_url()?)
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+}
+
+/// How many connections to the test Valkey bear `name`.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from listing its connections; run
+/// `scripts/db.sh start` first.
+pub async fn connections_named(name: &str) -> anyhow::Result<usize> {
+    let mut connection = test_valkey().await?;
+    let clients: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(&mut connection)
+        .await
+        .context("listing the test Valkey's connections")?;
+    let field = format!("name={name}");
+    Ok(clients
+        .lines()
+        .filter(|client| client.split(' ').any(|part| part == field))
+        .count())
+}
+
+/// The keys the server stores a table under, after `table:<id>:`.
+const TABLE_KEYS: [&str; 3] = ["config", "seats", "steps"];
+
+/// Each key of the table `table_id`, with the seconds it has left as Valkey's `TTL` reports them:
+/// `-1` for a key that never expires, `-2` for a missing one.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn table_key_ttls(table_id: &str) -> anyhow::Result<Vec<(String, i64)>> {
+    let mut connection = test_valkey().await?;
+    let mut ttls = Vec::with_capacity(TABLE_KEYS.len());
+    for key in TABLE_KEYS.map(|part| format!("table:{table_id}:{part}")) {
+        let ttl: i64 = connection
+            .ttl(&key)
+            .await
+            .with_context(|| format!("reading the time {key} has left"))?;
+        ttls.push((key, ttl));
+    }
+    Ok(ttls)
+}
+
+/// Sets every key of the table `table_id` to expire after `seconds`.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn set_table_ttl(table_id: &str, seconds: i64) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    for key in TABLE_KEYS.map(|part| format!("table:{table_id}:{part}")) {
+        let () = connection
+            .expire(&key, seconds)
+            .await
+            .with_context(|| format!("setting {key} to expire"))?;
+    }
+    Ok(())
+}
+
+/// A connection to the test Valkey.
+async fn test_valkey() -> anyhow::Result<MultiplexedConnection> {
+    let url = test_valkey_url()?;
+    redis::Client::open(url.as_str())
+        .with_context(|| format!("reading {url}"))?
+        .get_multiplexed_async_connection()
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+}
+
+/// The URL of the test Valkey named in `config/test.toml`.
+fn test_valkey_url() -> anyhow::Result<Url> {
     let config: TestConfig = toml::from_str(
         &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
     )
     .with_context(|| format!("reading {TEST_CONFIG}"))?;
-    Store::connect(&config.valkey.url)
-        .await
-        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+    Ok(config.valkey.url)
 }
 
 /// Runs `future` to completion on a single-threaded runtime of its own, as `#[tokio::test]` does,

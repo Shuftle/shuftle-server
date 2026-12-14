@@ -19,6 +19,7 @@ hyper-util.workspace = true
 jsonwebtoken.workspace = true
 pkcs8.workspace = true
 proptest.workspace = true
+redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shuftlib.workspace = true

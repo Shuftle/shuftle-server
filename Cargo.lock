@@ -2206,6 +2206,7 @@ dependencies = [
  "jsonwebtoken",
  "pkcs8",
  "proptest",
+ "redis",
  "serde",
  "serde_json",
  "shuftlib",

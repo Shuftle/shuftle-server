@@ -1,11 +1,15 @@
 //! Live state in Valkey: the tables being played.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, bail};
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
-use redis::{Client, Cmd, aio::ConnectionManager, streams::StreamRangeReply};
+use redis::{
+    AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline,
+    aio::{ConnectionManager, MultiplexedConnection},
+    streams::{StreamRangeReply, StreamReadOptions, StreamReadReply},
+};
 use shuftlib::{
     engine::StepOf,
     tressette::{self, Seat, Tressette},
@@ -18,9 +22,19 @@ use url::Url;
 /// carries only the generic `ERR` code, so the text is what identifies it.
 const ID_NOT_ABOVE_LAST: &str = "equal or smaller than the target stream top item";
 
+/// How long a follower's connection waits for Valkey to answer, beyond the time a read blocks,
+/// before counting the read as failed.
+const FOLLOW_REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long, in seconds, a table stays in Valkey after its last write. Games in progress write
+/// far more often, and a player who lost their connection near the end has time to come back
+/// and see the result.
+const TABLE_TTL_SECONDS: i64 = 10 * 60;
+
 /// A connection to Valkey, shared by every call and reconnecting on its own.
 #[derive(Clone)]
 pub struct Store {
+    client: Client,
     connection: ConnectionManager,
 }
 
@@ -32,10 +46,43 @@ impl Store {
     /// Returns the error that kept the connection from opening.
     pub async fn connect(url: &Url) -> anyhow::Result<Self> {
         let client = Client::open(url.as_str()).with_context(|| format!("reading {url}"))?;
-        let connection = ConnectionManager::new(client)
+        let connection = ConnectionManager::new(client.clone())
             .await
             .with_context(|| format!("connecting to {url}"))?;
-        Ok(Self { connection })
+        Ok(Self { client, connection })
+    }
+
+    /// Opens a connection of its own, named `follow:<id>`, for waiting on new steps at the table
+    /// `id`, since a blocking read holds up every other call on its connection. Each read blocks
+    /// for up to `block`, so a dead connection shows as a read that gets no answer in time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the connection from opening, or why Valkey cannot block for
+    /// `block`.
+    pub async fn follower(&self, id: TableId, block: Duration) -> anyhow::Result<Follower> {
+        let block_ms = usize::try_from(block.as_millis())
+            .with_context(|| format!("blocking for {block:?} is too long for Valkey"))?;
+        let reply_timeout = block
+            .checked_add(FOLLOW_REPLY_MARGIN)
+            .with_context(|| format!("blocking for {block:?} is too long for a reply timeout"))?;
+        let config = AsyncConnectionConfig::new().set_response_timeout(Some(reply_timeout));
+        let mut connection = self
+            .client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+            .with_context(|| format!("opening a connection to follow table {id}"))?;
+        redis::cmd("CLIENT")
+            .arg("SETNAME")
+            .arg(format!("follow:{id}"))
+            .query_async::<()>(&mut connection)
+            .await
+            .with_context(|| format!("naming the connection following table {id}"))?;
+        Ok(Follower {
+            connection,
+            id,
+            block_ms,
+        })
     }
 
     /// Stores `table` under a new id, which it returns.
@@ -73,6 +120,7 @@ impl Store {
             .ignore();
         pipe.add_command(steps_entry(id, StepNo(0), &records))
             .ignore();
+        expire_later(&mut pipe, id);
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
@@ -97,15 +145,23 @@ impl Store {
                 steps.into_iter().map(tressette_record).collect::<Vec<_>>()
             }
         };
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .add_command(steps_entry(id, after, &records))
+            .ignore();
+        expire_later(&mut pipe, id);
         let mut connection = self.connection.clone();
-        steps_entry(id, after, &records)
-            .query_async::<()>(&mut connection)
+        pipe.query_async::<()>(&mut connection)
             .await
             .map_err(|error| {
-                if error
-                    .detail()
-                    .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
-                {
+                let refused = error.clone().into_server_errors().is_some_and(|errors| {
+                    errors.iter().any(|(_, error)| {
+                        error
+                            .details()
+                            .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
+                    })
+                });
+                if refused {
                     AppendError::Conflict
                 } else {
                     AppendError::Internal(
@@ -137,6 +193,44 @@ impl Store {
         read_table(&config, seats, &steps)
             .with_context(|| format!("reading table {id}"))
             .map_err(LoadError::Internal)
+    }
+}
+
+/// A connection waiting for new steps at a table.
+pub struct Follower {
+    connection: MultiplexedConnection,
+    /// The table followed.
+    id: TableId,
+    /// How long each read blocks, in milliseconds.
+    block_ms: usize,
+}
+
+impl Follower {
+    /// Waits until the table holds steps after step `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering.
+    pub async fn wait_after(&mut self, after: StepNo) -> anyhow::Result<()> {
+        let options = StreamReadOptions::default().block(self.block_ms);
+        loop {
+            let reply: Option<StreamReadReply> = self
+                .connection
+                .xread_options(&[steps_key(self.id)], &[format!("{}-0", after.0)], &options)
+                .await
+                .with_context(|| format!("waiting for steps at table {}", self.id))?;
+            if reply.is_some_and(|reply| !reply.keys.is_empty()) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Adds to `pipe` the commands setting every key of the table `id` to expire `TABLE_TTL_SECONDS`
+/// from now.
+fn expire_later(pipe: &mut Pipeline, id: TableId) {
+    for key in [config_key(id), seats_key(id), steps_key(id)] {
+        pipe.expire(key, TABLE_TTL_SECONDS).ignore();
     }
 }
 

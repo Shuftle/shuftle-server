@@ -1,24 +1,35 @@
 //! Tables: seated players follow and play their games.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use anyhow::Context;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
     ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
-    ListActiveTablesResponse, Snapshot, SubscribeRequest, SubscribeResponse, View, action,
-    subscribe_response::Kind, table_service_server::TableService, view::Game,
+    ListActiveTablesResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View,
+    action, subscribe_response::Kind, table_service_server::TableService, update, view::Game,
 };
-use shuftlib::rand::{
-    SeedableRng,
-    rngs::{StdRng, SysRng},
+use shuftlib::{
+    rand::{
+        SeedableRng,
+        rngs::{StdRng, SysRng},
+    },
+    tressette::{Seat, Tressette},
 };
-use tables::{ActError, Move, NotSeated, StepNo, TableId};
+use tables::{ActError, Move, NotSeated, StepNo, Table, TableId};
+use tokio::sync::mpsc;
 use tonic::{
     Request, Response, Status,
-    codegen::tokio_stream::{self, Once},
+    codegen::{BoxStream, tokio_stream::wrappers::ReceiverStream},
 };
-use valkey::{AnySteps, AnyTable, AppendError, LoadError, Store};
+use valkey::{AnySteps, AnyTable, AppendError, Follower, LoadError, Store};
+
+/// How long one wait for new steps blocks in Valkey. A finite wait lets a dead connection show
+/// as a read that gets no answer in time.
+const FOLLOW_BLOCK: Duration = Duration::from_secs(10);
+
+/// How many messages wait for a subscriber to read them before the server waits too.
+const SUBSCRIBER_BUFFER: usize = 16;
 
 /// Answers table calls from the tables kept in `store`.
 pub struct Tables {
@@ -28,7 +39,7 @@ pub struct Tables {
 
 #[tonic::async_trait]
 impl TableService for Tables {
-    type SubscribeStream = Once<Result<SubscribeResponse, Status>>;
+    type SubscribeStream = BoxStream<SubscribeResponse>;
 
     async fn subscribe(
         &self,
@@ -37,27 +48,45 @@ impl TableService for Tables {
         let player = caller(&request)?;
         let request = request.into_inner();
         let id = table_id(request.table_id)?;
-        if request.since_step != 0 {
-            return Err(Status::unimplemented(
-                "resuming from since_step above 0 is not implemented yet",
-            ));
-        }
-        let snapshot = match self.store.load_table(id).await.map_err(load_status)? {
+        let (seat, first) = match self.store.load_table(id).await.map_err(load_status)? {
             AnyTable::Tressette(table) => {
                 let seat = table.seat_of(player).map_err(not_seated_status)?;
-                Snapshot {
-                    step_no: step_no(table.log().len())?,
-                    view: Some(View {
-                        game: Some(Game::Tressette(
-                            table.observe(seat).try_into().map_err(internal_status)?,
-                        )),
-                    }),
-                }
+                let last = step_no(table.log().len())?;
+                let messages = if request.since_step == 0 {
+                    vec![Kind::Snapshot(Box::new(Snapshot {
+                        step_no: last,
+                        view: Some(View {
+                            game: Some(Game::Tressette(
+                                table.observe(seat).try_into().map_err(internal_status)?,
+                            )),
+                        }),
+                    }))]
+                } else {
+                    tressette_steps(&table, seat, request.since_step)?
+                };
+                let first = NewSteps {
+                    messages,
+                    last,
+                    over: table.is_over(),
+                };
+                (seat, first)
             }
         };
-        Ok(Response::new(tokio_stream::once(Ok(SubscribeResponse {
-            kind: Some(Kind::Snapshot(Box::new(snapshot))),
-        }))))
+        let follower = self
+            .store
+            .follower(id, FOLLOW_BLOCK)
+            .await
+            .map_err(internal_status)?;
+        let (sender, receiver) = mpsc::channel(SUBSCRIBER_BUFFER);
+        tokio::spawn(follow(
+            self.store.clone(),
+            follower,
+            id,
+            seat,
+            first,
+            sender,
+        ));
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
 
     async fn act(&self, request: Request<ActRequest>) -> Result<Response<ActResponse>, Status> {
@@ -113,6 +142,96 @@ impl TableService for Tables {
             "ListActiveTables is not implemented yet",
         ))
     }
+}
+
+/// Sends `steps` to the subscriber at `sender`, then every later step taken at the table `id`, as
+/// `seat` sees it, until the game ends, the subscriber leaves or a step cannot be sent.
+async fn follow(
+    store: Store,
+    mut follower: Follower,
+    id: TableId,
+    seat: Seat,
+    mut steps: NewSteps,
+    sender: mpsc::Sender<Result<SubscribeResponse, Status>>,
+) {
+    loop {
+        for kind in steps.messages {
+            if sender
+                .send(Ok(SubscribeResponse { kind: Some(kind) }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if steps.over {
+            return;
+        }
+        let next = tokio::select! {
+            () = sender.closed() => return,
+            next = next_steps(&store, &mut follower, id, seat, steps.last) => next,
+        };
+        match next {
+            Ok(next) => steps = next,
+            Err(status) => {
+                // The subscriber may have left already: there is no one else to tell.
+                sender.send(Err(status)).await.ok();
+                return;
+            }
+        }
+    }
+}
+
+/// Steps a subscriber has yet to receive.
+struct NewSteps {
+    /// The steps, as the subscriber's seat sees them.
+    messages: Vec<Kind>,
+    /// The number of the table's last step once they are taken.
+    last: u64,
+    /// Whether they end the game.
+    over: bool,
+}
+
+/// Waits for steps at the table `id` after step `last`, and returns them as `seat` sees them.
+async fn next_steps(
+    store: &Store,
+    follower: &mut Follower,
+    id: TableId,
+    seat: Seat,
+    last: u64,
+) -> Result<NewSteps, Status> {
+    follower
+        .wait_after(StepNo(last))
+        .await
+        .map_err(internal_status)?;
+    let AnyTable::Tressette(table) = store.load_table(id).await.map_err(load_status)?;
+    Ok(NewSteps {
+        messages: tressette_steps(&table, seat, last)?,
+        last: step_no(table.log().len())?,
+        over: table.is_over(),
+    })
+}
+
+/// The steps of `table` after step `since`, as `seat` sees them.
+fn tressette_steps(table: &Table<Tressette>, seat: Seat, since: u64) -> Result<Vec<Kind>, Status> {
+    // A step past what usize holds is past the end of any log: nothing to send.
+    let after = usize::try_from(since).unwrap_or(usize::MAX);
+    let updates = table
+        .updates_for(seat, after)
+        .context("the stored log should replay, as loading it did. This is a bug.")
+        .map_err(internal_status)?;
+    // Saturates only when there are no updates to number.
+    Ok((since.saturating_add(1)..)
+        .zip(updates)
+        .map(|(step_no, update)| {
+            Kind::Step(Step {
+                step_no,
+                update: Some(Update {
+                    game: Some(update::Game::Tressette(update.into())),
+                }),
+            })
+        })
+        .collect())
 }
 
 /// The gRPC status telling the caller what to do about `error`.
