@@ -1,8 +1,10 @@
 //! Tables: seated players follow their games.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail, ensure};
+use fail_parallel::FailPointRegistry;
+use grpc::test_utils::ACT_BEFORE_SAVE;
 use identity::PlayerId;
 use proptest::{
     prelude::{Strategy, any},
@@ -23,7 +25,7 @@ use shuftlib::{
 use tables::{NewTable, Table};
 use test_utils::{
     Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
-    spawn_server, test_store, unshuffled_deal,
+    spawn_server, spawn_server_with_failpoints, test_store, unshuffled_deal,
 };
 use tokio::time::{Instant, sleep, timeout};
 use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue};
@@ -412,6 +414,104 @@ fn a_legal_action_shows_in_the_next_snapshot() -> anyhow::Result<()> {
             Ok(())
         },
     )
+}
+
+#[test]
+fn retrying_a_move_the_table_took_succeeds() -> anyhow::Result<()> {
+    let cases = (played_session_strategy(), any::<Index>()).prop_filter_map(
+        "a seat whose turn it is",
+        |(session, index)| {
+            let (seat, action, _) = turn(&session, index)?;
+            Some((session, seat, action))
+        },
+    );
+    check_against_server(
+        file!(),
+        &cases,
+        |address, (session, seat, action)| async move {
+            let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let step_no = u64::try_from(session.log().len())?;
+            act(address, table_id.clone(), step_no, action).await??;
+
+            let retry = act(address, table_id, step_no, action).await?;
+
+            ensure!(retry.is_ok(), "got {retry:?}, expected OK");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_different_move_from_a_step_already_moved_past_is_aborted() -> anyhow::Result<()> {
+    let cases = (played_session_strategy(), any::<Index>(), any::<Index>()).prop_filter_map(
+        "a seat whose turn it is, with two different legal moves",
+        |(session, first, second)| {
+            let (seat, taken, _) = turn(&session, first)?;
+            let (_, other, _) = turn(&session, second)?;
+            (other != taken).then_some((session, seat, taken, other))
+        },
+    );
+    check_against_server(
+        file!(),
+        &cases,
+        |address, (session, seat, taken, other)| async move {
+            let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let step_no = u64::try_from(session.log().len())?;
+            act(address, table_id.clone(), step_no, taken).await??;
+
+            let result = act(address, table_id, step_no, other).await?;
+
+            ensure!(
+                result
+                    .as_ref()
+                    .is_err_and(|status| status.code() == Code::Aborted),
+                "got {result:?}, expected ABORTED"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_retry_racing_the_original_move_succeeds() -> anyhow::Result<()> {
+    let deal = unshuffled_deal()?;
+    let mut session = Session::<Tressette>::new(Config::default());
+    session.apply_chance(deal.clone())?;
+    let seat = *session
+        .status()
+        .to_act()
+        .first()
+        .context("a seat acts after the deal")?;
+    let action = *session
+        .observe(seat)
+        .legal_actions()
+        .first()
+        .context("the seat to act has a legal move")?;
+    let table_id = table_with_player(Config::default(), deal, seat).await?;
+    let failpoints = Arc::new(FailPointRegistry::new());
+    fail_parallel::cfg(Arc::clone(&failpoints), ACT_BEFORE_SAVE, "1*pause")
+        .map_err(anyhow::Error::msg)?;
+    let address = spawn_server_with_failpoints(Arc::clone(&failpoints)).await?;
+    let after_the_deal = 1;
+    let mut original = Box::pin(act(address, table_id.clone(), after_the_deal, action));
+    let mut retry = Box::pin(act(address, table_id, after_the_deal, action));
+
+    let (unpaused, paused) = timeout(STEP_WAIT, async {
+        tokio::select! {
+            result = &mut original => (result, retry),
+            result = &mut retry => (result, original),
+        }
+    })
+    .await?;
+    unpaused??;
+    fail_parallel::cfg(Arc::clone(&failpoints), ACT_BEFORE_SAVE, "off")
+        .map_err(anyhow::Error::msg)?;
+    let result = timeout(STEP_WAIT, paused).await??;
+
+    ensure!(result.is_ok(), "got {result:?}, expected OK");
+    Ok(())
 }
 
 /// A game in progress where the seat whose turn it is can end the hand, without ending the game,

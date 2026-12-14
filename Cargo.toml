@@ -52,6 +52,9 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http2", "tokio"] }
 # Property tests.
 proptest = "1"
 
+# Fail points, to pause the server at a chosen line in tests.
+fail-parallel = { version = "0.6", features = ["failpoints"] }
+
 # Command line.
 clap = { version = "4", features = ["derive"] }
 

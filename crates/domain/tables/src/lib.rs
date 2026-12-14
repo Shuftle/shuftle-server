@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use identity::PlayerId;
 use shuftlib::{
     engine::{
-        self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf, UpdateSeenOf, Viewer,
+        self, ChanceError, Game, ReplayErrorOf, Session, Status, Step, StepOf, UpdateSeenOf, Viewer,
     },
     rand::Rng,
 };
@@ -169,20 +169,29 @@ impl<G: Game> Table<G> {
     }
 
     /// Takes `request.action` for `request.player`, then draws from `rng` every chance outcome the
-    /// game waits for, such as the next deal. Returns the steps taken.
+    /// game waits for, such as the next deal. Returns the steps taken, or that the table already
+    /// took this move right after `request.step_no`.
     ///
     /// # Errors
     ///
     /// Returns [`ActError::Stale`] when the player has not seen the last step,
     /// [`ActError::NotSeated`] when the player holds no seat at this table, and
     /// [`ActError::Refused`] when the game does not accept the action.
-    pub fn act(
-        &mut self,
-        request: Move<G>,
-        rng: &mut impl Rng,
-    ) -> Result<Vec<StepOf<G>>, ActErrorOf<G>> {
-        if usize::try_from(request.step_no.0).ok() != Some(self.log().len()) {
-            return Err(ActError::Stale);
+    pub fn act(&mut self, request: Move<G>, rng: &mut impl Rng) -> Result<Acted<G>, ActErrorOf<G>> {
+        let seen = usize::try_from(request.step_no.0).ok();
+        if seen != Some(self.log().len()) {
+            let taken = self.seat_of(request.player).is_ok_and(|seat| {
+                seen.and_then(|seen| self.log().get(seen))
+                    == Some(&Step::Act {
+                        seat,
+                        action: request.action,
+                    })
+            });
+            return if taken {
+                Ok(Acted::AlreadyTaken)
+            } else {
+                Err(ActError::Stale)
+            };
         }
         let seat = self
             .seat_of(request.player)
@@ -204,8 +213,16 @@ impl<G: Game> Table<G> {
                 ))
             })?;
         }
-        Ok(self.log()[before..].to_vec())
+        Ok(Acted::Taken(self.log()[before..].to_vec()))
     }
+}
+
+/// What a move did to the table.
+pub enum Acted<G: Game> {
+    /// The table took the move: these steps follow it.
+    Taken(Vec<StepOf<G>>),
+    /// The table had already taken this move from this step, so nothing changed.
+    AlreadyTaken,
 }
 
 /// The number of a step: the count of steps taken up to and including it.

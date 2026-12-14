@@ -19,6 +19,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use fail_parallel::FailPointRegistry;
 use grpc::config::{Auth, Cors, Valkey};
 use http_body::Body;
 use http_body_util::Full;
@@ -86,6 +87,31 @@ pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr
         jwks_url.clone(),
     )
     .await
+}
+
+/// Starts the server on a free port of this machine, pausing at the fail points configured in
+/// `failpoints`, and returns its address. The server runs until the test's runtime shuts down.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_with_failpoints(
+    failpoints: Arc<FailPointRegistry>,
+) -> anyhow::Result<SocketAddr> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(grpc::serve_with_failpoints(
+        listener,
+        Cors {
+            allowed_origins: Vec::new(),
+        },
+        test_auth(keys.url().clone())?,
+        test_store().await?,
+        failpoints,
+        future::pending(),
+    ));
+    Ok(address)
 }
 
 /// Starts the server on a free port of this machine with `cors`, trusting the keys published at
