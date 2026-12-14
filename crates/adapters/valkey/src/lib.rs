@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
 use redis::{
-    AsyncCommands, AsyncConnectionConfig, Client, Cmd,
+    AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline,
     aio::{ConnectionManager, MultiplexedConnection},
     streams::{StreamRangeReply, StreamReadOptions, StreamReadReply},
 };
@@ -25,6 +25,11 @@ const ID_NOT_ABOVE_LAST: &str = "equal or smaller than the target stream top ite
 /// How long a follower's connection waits for Valkey to answer, beyond the time a read blocks,
 /// before counting the read as failed.
 const FOLLOW_REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long, in seconds, a table stays in Valkey after its last write. Games in progress write
+/// far more often, and a player who lost their connection near the end has time to come back
+/// and see the result.
+const TABLE_TTL_SECONDS: i64 = 10 * 60;
 
 /// A connection to Valkey, shared by every call and reconnecting on its own.
 #[derive(Clone)]
@@ -115,6 +120,7 @@ impl Store {
             .ignore();
         pipe.add_command(steps_entry(id, StepNo(0), &records))
             .ignore();
+        expire_later(&mut pipe, id);
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
@@ -139,15 +145,23 @@ impl Store {
                 steps.into_iter().map(tressette_record).collect::<Vec<_>>()
             }
         };
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .add_command(steps_entry(id, after, &records))
+            .ignore();
+        expire_later(&mut pipe, id);
         let mut connection = self.connection.clone();
-        steps_entry(id, after, &records)
-            .query_async::<()>(&mut connection)
+        pipe.query_async::<()>(&mut connection)
             .await
             .map_err(|error| {
-                if error
-                    .detail()
-                    .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
-                {
+                let refused = error.clone().into_server_errors().is_some_and(|errors| {
+                    errors.iter().any(|(_, error)| {
+                        error
+                            .details()
+                            .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
+                    })
+                });
+                if refused {
                     AppendError::Conflict
                 } else {
                     AppendError::Internal(
@@ -209,6 +223,14 @@ impl Follower {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Adds to `pipe` the commands setting every key of the table `id` to expire `TABLE_TTL_SECONDS`
+/// from now.
+fn expire_later(pipe: &mut Pipeline, id: TableId) {
+    for key in [config_key(id), seats_key(id), steps_key(id)] {
+        pipe.expire(key, TABLE_TTL_SECONDS).ignore();
     }
 }
 

@@ -746,3 +746,36 @@ fn a_subscriber_gets_steps_taken_one_after_the_other() -> anyhow::Result<()> {
         },
     )
 }
+
+#[test]
+fn subscribing_to_a_finished_game_ends_after_what_was_missed() -> anyhow::Result<()> {
+    let cases = (game_ending_turn_strategy(), seat_strategy(), any::<Index>());
+    check_against_server(
+        file!(),
+        &cases,
+        |address, ((_, _, _, finished), seat, index)| async move {
+            let table = NewTable::<Tressette>::new(*finished.config(), seating(seat)?)?;
+            let table_id = stored(Table::replay(table, finished.log().to_vec())?).await?;
+            let since_step = u64::try_from(index.index(finished.log().len()))?;
+            let expected = if since_step == 0 {
+                vec![snapshot(&finished, seat)?]
+            } else {
+                steps(&finished, seat, since_step)?
+            };
+
+            let mut stream = subscription_since(address, PLAYER, table_id, since_step).await??;
+            let received = next_messages(&mut stream, expected.len()).await?;
+            let end = timeout(STEP_WAIT, stream.message()).await;
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
+            ensure!(
+                matches!(end, Ok(Ok(None))),
+                "got {end:?}, expected the stream to end"
+            );
+            Ok(())
+        },
+    )
+}

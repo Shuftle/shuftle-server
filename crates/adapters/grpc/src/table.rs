@@ -48,7 +48,7 @@ impl TableService for Tables {
         let player = caller(&request)?;
         let request = request.into_inner();
         let id = table_id(request.table_id)?;
-        let (messages, seat, last) = match self.store.load_table(id).await.map_err(load_status)? {
+        let (seat, first) = match self.store.load_table(id).await.map_err(load_status)? {
             AnyTable::Tressette(table) => {
                 let seat = table.seat_of(player).map_err(not_seated_status)?;
                 let last = step_no(table.log().len())?;
@@ -64,7 +64,12 @@ impl TableService for Tables {
                 } else {
                     tressette_steps(&table, seat, request.since_step)?
                 };
-                (messages, seat, last)
+                let first = NewSteps {
+                    messages,
+                    last,
+                    over: table.is_over(),
+                };
+                (seat, first)
             }
         };
         let follower = self
@@ -78,8 +83,7 @@ impl TableService for Tables {
             follower,
             id,
             seat,
-            messages,
-            last,
+            first,
             sender,
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
@@ -140,21 +144,18 @@ impl TableService for Tables {
     }
 }
 
-/// Sends `messages` to the subscriber at `sender`, then every step taken at the table `id` after
-/// step `last`, as `seat` sees it, until the game ends, the subscriber leaves or a step cannot be
-/// sent.
+/// Sends `steps` to the subscriber at `sender`, then every later step taken at the table `id`, as
+/// `seat` sees it, until the game ends, the subscriber leaves or a step cannot be sent.
 async fn follow(
     store: Store,
     mut follower: Follower,
     id: TableId,
     seat: Seat,
-    mut messages: Vec<Kind>,
-    mut last: u64,
+    mut steps: NewSteps,
     sender: mpsc::Sender<Result<SubscribeResponse, Status>>,
 ) {
-    let mut over = false;
     loop {
-        for kind in messages {
+        for kind in steps.messages {
             if sender
                 .send(Ok(SubscribeResponse { kind: Some(kind) }))
                 .await
@@ -163,19 +164,15 @@ async fn follow(
                 return;
             }
         }
-        if over {
+        if steps.over {
             return;
         }
         let next = tokio::select! {
             () = sender.closed() => return,
-            next = next_steps(&store, &mut follower, id, seat, last) => next,
+            next = next_steps(&store, &mut follower, id, seat, steps.last) => next,
         };
         match next {
-            Ok(steps) => {
-                messages = steps.messages;
-                last = steps.last;
-                over = steps.over;
-            }
+            Ok(next) => steps = next,
             Err(status) => {
                 // The subscriber may have left already: there is no one else to tell.
                 sender.send(Err(status)).await.ok();
@@ -189,7 +186,7 @@ async fn follow(
 struct NewSteps {
     /// The steps, as the subscriber's seat sees them.
     messages: Vec<Kind>,
-    /// The number of the last of them.
+    /// The number of the table's last step once they are taken.
     last: u64,
     /// Whether they end the game.
     over: bool,
