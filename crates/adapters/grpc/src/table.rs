@@ -16,7 +16,7 @@ use shuftlib::{
     },
     tressette::{Seat, Tressette},
 };
-use tables::{ActError, Move, NotSeated, StepNo, Table, TableId};
+use tables::{ActError, Acted, Move, NotSeated, StepNo, Table, TableId};
 use tokio::sync::mpsc;
 use tonic::{
     Request, Response, Status,
@@ -108,7 +108,7 @@ impl TableService for Tables {
                 let mut rng = StdRng::try_from_rng(&mut SysRng)
                     .context("seeding a generator from the system")
                     .map_err(internal_status)?;
-                let steps = table
+                let acted = table
                     .act(
                         Move {
                             player,
@@ -118,10 +118,14 @@ impl TableService for Tables {
                         &mut rng,
                     )
                     .map_err(act_status)?;
-                self.store
-                    .append(id, step_no, AnySteps::Tressette(steps))
-                    .await
-                    .map_err(append_status)?;
+                match acted {
+                    Acted::Taken(steps) => self
+                        .store
+                        .append(id, step_no, AnySteps::Tressette(steps))
+                        .await
+                        .map_err(append_status)?,
+                    Acted::AlreadyTaken => {}
+                }
             }
         }
         Ok(Response::new(ActResponse {}))
