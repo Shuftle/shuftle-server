@@ -120,13 +120,43 @@ struct TestConfig {
 /// Returns the error that kept the file from being read or the connection from opening; run
 /// `scripts/db.sh start` first.
 pub async fn test_store() -> anyhow::Result<Store> {
+    Store::connect(&test_valkey_url()?)
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+}
+
+/// How many connections to the test Valkey bear `name`.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from listing its connections; run
+/// `scripts/db.sh start` first.
+pub async fn connections_named(name: &str) -> anyhow::Result<usize> {
+    let url = test_valkey_url()?;
+    let mut connection = redis::Client::open(url.as_str())
+        .with_context(|| format!("reading {url}"))?
+        .get_multiplexed_async_connection()
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")?;
+    let clients: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(&mut connection)
+        .await
+        .context("listing the test Valkey's connections")?;
+    let field = format!("name={name}");
+    Ok(clients
+        .lines()
+        .filter(|client| client.split(' ').any(|part| part == field))
+        .count())
+}
+
+/// The URL of the test Valkey named in `config/test.toml`.
+fn test_valkey_url() -> anyhow::Result<Url> {
     let config: TestConfig = toml::from_str(
         &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
     )
     .with_context(|| format!("reading {TEST_CONFIG}"))?;
-    Store::connect(&config.valkey.url)
-        .await
-        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+    Ok(config.valkey.url)
 }
 
 /// Runs `future` to completion on a single-threaded runtime of its own, as `#[tokio::test]` does,

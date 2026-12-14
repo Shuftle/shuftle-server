@@ -1,6 +1,6 @@
 //! Tables: seated players follow their games.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, bail, ensure};
 use identity::PlayerId;
@@ -16,21 +16,25 @@ use proto::shuftle::{
     tressette::v1alpha1 as tressette_wire,
 };
 use shuftlib::{
-    engine::{self, Observation, Session},
+    engine::{self, Observation, Session, Viewer},
     testing::{config_strategy, deal_strategy, played_session_strategy, seat_strategy},
     tressette::{Action, Config, Deal, HAND_SIZE, Seat, Tressette},
 };
 use tables::{NewTable, Table};
 use test_utils::{
-    Claims, TestKey, check_against_server, dealt_table, not_a_uuid, spawn_server, test_store,
-    unshuffled_deal,
+    Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
+    spawn_server, test_store, unshuffled_deal,
 };
+use tokio::time::{Instant, sleep, timeout};
 use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue};
 use uuid::Uuid;
 use valkey::AnyTable;
 
 /// A player id as the identity provider issues it.
 const PLAYER: &str = "6f1c7c4e-0b7a-4b5e-9d2a-3f8e2c1d5a90";
+
+/// How long a subscriber waits for a message before the test counts it as missing.
+const STEP_WAIT: Duration = Duration::from_secs(5);
 
 /// Subscribes to `table_id` from the start on the server at `address`, as `PLAYER`, returning the
 /// stream or the status refusing it.
@@ -48,11 +52,22 @@ async fn subscription_as(
     player: &str,
     table_id: TableId,
 ) -> anyhow::Result<Result<Streaming<SubscribeResponse>, Status>> {
+    subscription_since(address, player, table_id, 0).await
+}
+
+/// Subscribes to `table_id` after step `since_step` on the server at `address`, as `player`,
+/// returning the stream or the status refusing it.
+async fn subscription_since(
+    address: SocketAddr,
+    player: &str,
+    table_id: TableId,
+    since_step: u64,
+) -> anyhow::Result<Result<Streaming<SubscribeResponse>, Status>> {
     let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
     let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
     let mut request = Request::new(SubscribeRequest {
         table_id: Some(table_id),
-        since_step: 0,
+        since_step,
     });
     request.metadata_mut().insert(
         "authorization",
@@ -224,7 +239,19 @@ async fn act(
     step_no: u64,
     action: Action,
 ) -> anyhow::Result<Result<(), Status>> {
-    let token = TestKey::published()?.sign(&Claims::valid(PLAYER)?)?;
+    act_as(address, PLAYER, table_id, step_no, action).await
+}
+
+/// Asks the server at `address`, as `player`, to take `action` at `table_id` after step `step_no`,
+/// returning the call's outcome.
+async fn act_as(
+    address: SocketAddr,
+    player: &str,
+    table_id: TableId,
+    step_no: u64,
+    action: Action,
+) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
     let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
     let mut request = Request::new(ActRequest {
         table_id: Some(table_id),
@@ -441,6 +468,280 @@ fn ending_a_hand_deals_the_next() -> anyhow::Result<()> {
                     "{held:?} got {snapshot:?}, expected step {after_the_deal} and a full hand"
                 );
             }
+            Ok(())
+        },
+    )
+}
+
+/// A game in progress, a seat, and a step before its last one.
+fn resumed_session_strategy() -> impl Strategy<Value = (Session<Tressette>, Seat, u64)> {
+    (played_session_strategy(), seat_strategy(), any::<Index>()).prop_filter_map(
+        "a game with a step after the first",
+        |(session, seat, index)| {
+            let earlier_steps = session.log().len().checked_sub(1).filter(|&n| n > 0)?;
+            let since_step = 1 + index.index(earlier_steps);
+            Some((session, seat, u64::try_from(since_step).ok()?))
+        },
+    )
+}
+
+#[test]
+fn a_resuming_player_gets_the_steps_it_missed() -> anyhow::Result<()> {
+    check_against_server(
+        file!(),
+        &resumed_session_strategy(),
+        |address, (session, seat, since_step)| async move {
+            let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let expected = steps(&session, seat, since_step)?;
+
+            let mut stream = subscription_since(address, PLAYER, table_id, since_step).await??;
+            let received = next_messages(&mut stream, expected.len()).await?;
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// The next `count` messages on `stream`, failing if one does not arrive in time.
+async fn next_messages(
+    stream: &mut Streaming<SubscribeResponse>,
+    count: usize,
+) -> anyhow::Result<Vec<SubscribeResponse>> {
+    let mut received = Vec::with_capacity(count);
+    while received.len() < count {
+        let message = timeout(STEP_WAIT, stream.message())
+            .await
+            .context("no message arrived")??
+            .with_context(|| format!("the stream ended after {received:?}"))?;
+        received.push(message);
+    }
+    Ok(received)
+}
+
+/// The steps of `session` after the first `since`, as `seat` receives them.
+fn steps(
+    session: &Session<Tressette>,
+    seat: Seat,
+    since: u64,
+) -> anyhow::Result<Vec<SubscribeResponse>> {
+    Ok((since + 1..)
+        .zip(session.updates_for(Viewer::Seat(seat), usize::try_from(since)?)?)
+        .map(|(step_no, update)| SubscribeResponse {
+            kind: Some(Kind::Step(table_wire::Step {
+                step_no,
+                update: Some(table_wire::Update {
+                    game: Some(table_wire::update::Game::Tressette(update.into())),
+                }),
+            })),
+        })
+        .collect())
+}
+
+#[test]
+fn a_subscriber_gets_a_step_taken_after_its_snapshot() -> anyhow::Result<()> {
+    let cases = (legal_turn_strategy(), seat_strategy());
+    check_against_server(
+        file!(),
+        &cases,
+        |address, ((session, seat, action, after), watcher)| async move {
+            let players = seating(seat)?;
+            let table = NewTable::<Tressette>::new(*session.config(), players.clone())?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let watching = player_in(&players, watcher)?;
+            let before = u64::try_from(session.log().len())?;
+            let expected = steps(&after, watcher, before)?;
+
+            let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
+            let first = stream.message().await?;
+            ensure!(
+                first.as_ref() == Some(&snapshot(&session, watcher)?),
+                "got {first:?}, expected the snapshot before the action"
+            );
+            act(address, table_id, before, action).await??;
+            let received = next_messages(&mut stream, expected.len()).await?;
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// How long the test gives a connection to close before counting it as leaked.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the test checks Valkey while waiting for a connection to close.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[tokio::test]
+async fn a_leaving_subscriber_frees_its_valkey_connection() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let table_id = table_with_player(Config::default(), unshuffled_deal()?, Seat::North).await?;
+    let name = format!("follow:{}", table_id.value);
+    let mut stream = subscription(address, table_id).await??;
+    next_messages(&mut stream, 1).await?;
+    let following = connections_named(&name).await?;
+    ensure!(
+        following == 1,
+        "{following} connections follow the table, expected 1"
+    );
+
+    drop(stream);
+    let deadline = Instant::now() + CLOSE_WAIT;
+    let mut left = following;
+    while left > 0 && Instant::now() < deadline {
+        sleep(POLL_INTERVAL).await;
+        left = connections_named(&name).await?;
+    }
+
+    ensure!(left == 0, "{left} connections still follow the table");
+    Ok(())
+}
+
+/// The player holding `seat` among `players`.
+fn player_in(players: &[(Seat, PlayerId)], seat: Seat) -> anyhow::Result<String> {
+    players
+        .iter()
+        .find(|&&(held, _)| held == seat)
+        .map(|(_, player)| player.to_string())
+        .context("every seat is taken")
+}
+
+#[test]
+fn a_move_and_the_deal_it_causes_reach_a_subscriber_as_two_steps() -> anyhow::Result<()> {
+    let cases = (hand_ending_turn_strategy(), seat_strategy());
+    check_against_server(
+        file!(),
+        &cases,
+        |address, ((session, seat, action), watcher)| async move {
+            let players = seating(seat)?;
+            let table = NewTable::<Tressette>::new(*session.config(), players.clone())?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let watching = player_in(&players, watcher)?;
+            let before = u64::try_from(session.log().len())?;
+            let mut live = subscription_as(address, &watching, table_id.clone()).await??;
+            next_messages(&mut live, 1).await?;
+
+            act(address, table_id.clone(), before, action).await??;
+            let received = next_messages(&mut live, 2).await?;
+            let mut resumed = subscription_since(address, &watching, table_id, before).await??;
+            let expected = next_messages(&mut resumed, 2).await?;
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// A game in progress where the seat whose turn it is can end the game, with the action it takes
+/// to do so and the game after it.
+fn game_ending_turn_strategy()
+-> impl Strategy<Value = (Session<Tressette>, Seat, Action, Session<Tressette>)> {
+    (played_session_strategy(), any::<Index>()).prop_filter_map(
+        "a hand that ends the game",
+        |(mut session, index)| {
+            loop {
+                let (seat, action, after) = turn(&session, index)?;
+                match after.status() {
+                    engine::Status::Over(_) => return Some((session, seat, action, after)),
+                    engine::Status::ToAct(_) => session = after,
+                    engine::Status::Chance => return None,
+                }
+            }
+        },
+    )
+}
+
+#[test]
+fn a_subscriber_gets_the_last_step_then_the_stream_ends() -> anyhow::Result<()> {
+    let cases = (game_ending_turn_strategy(), seat_strategy());
+    check_against_server(
+        file!(),
+        &cases,
+        |address, ((session, seat, action, after), watcher)| async move {
+            let players = seating(seat)?;
+            let table = NewTable::<Tressette>::new(*session.config(), players.clone())?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let watching = player_in(&players, watcher)?;
+            let before = u64::try_from(session.log().len())?;
+            let expected = steps(&after, watcher, before)?;
+            let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
+            next_messages(&mut stream, 1).await?;
+
+            act(address, table_id, before, action).await??;
+            let received = next_messages(&mut stream, expected.len()).await?;
+            let end = timeout(STEP_WAIT, stream.message()).await;
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
+            ensure!(
+                matches!(end, Ok(Ok(None))),
+                "got {end:?}, expected the stream to end"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// A seat and the action it takes on its turn.
+type Turn = (Seat, Action);
+
+/// A game in progress, two turns in a row that end neither the hand nor the game, and the game
+/// after both.
+fn two_turns_strategy()
+-> impl Strategy<Value = (Session<Tressette>, Turn, Turn, Session<Tressette>)> {
+    (legal_turn_strategy(), any::<Index>()).prop_filter_map(
+        "a second turn that does not end the hand",
+        |((session, first_seat, first_action, between), index)| {
+            let (second_seat, second_action, after) = turn(&between, index)?;
+            (after.status() != engine::Status::Chance).then_some((
+                session,
+                (first_seat, first_action),
+                (second_seat, second_action),
+                after,
+            ))
+        },
+    )
+}
+
+#[test]
+fn a_subscriber_gets_steps_taken_one_after_the_other() -> anyhow::Result<()> {
+    let cases = (two_turns_strategy(), seat_strategy());
+    check_against_server(
+        file!(),
+        &cases,
+        |address, ((session, (first_seat, first), (second_seat, second), after), watcher)| async move {
+            let players = seating(first_seat)?;
+            let table = NewTable::<Tressette>::new(*session.config(), players.clone())?;
+            let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
+            let watching = player_in(&players, watcher)?;
+            let second_player = player_in(&players, second_seat)?;
+            let before = u64::try_from(session.log().len())?;
+            let expected = steps(&after, watcher, before)?;
+            let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
+            next_messages(&mut stream, 1).await?;
+
+            act(address, table_id.clone(), before, first).await??;
+            let mut received = next_messages(&mut stream, 1).await?;
+            act_as(address, &second_player, table_id, before + 1, second).await??;
+            received.extend(next_messages(&mut stream, 1).await?);
+
+            ensure!(
+                received == expected,
+                "got {received:?}, expected {expected:?}"
+            );
             Ok(())
         },
     )

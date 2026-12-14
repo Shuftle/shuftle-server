@@ -5,7 +5,9 @@ use std::{fmt, str::FromStr};
 use anyhow::anyhow;
 use identity::PlayerId;
 use shuftlib::{
-    engine::{self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf},
+    engine::{
+        self, ChanceError, Game, ReplayErrorOf, Session, Status, StepOf, UpdateSeenOf, Viewer,
+    },
     rand::Rng,
 };
 use thiserror::Error;
@@ -133,6 +135,24 @@ impl<G: Game> Table<G> {
     /// What `seat` may see of the game.
     pub fn observe(&self, seat: G::Seat) -> G::Observation {
         self.session.observe(seat)
+    }
+
+    /// Whether the game has ended.
+    pub fn is_over(&self) -> bool {
+        matches!(self.session.status(), Status::Over(_))
+    }
+
+    /// What `seat` saw of every step after the first `since`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the log cannot be replayed.
+    pub fn updates_for(
+        &self,
+        seat: G::Seat,
+        since: usize,
+    ) -> Result<Vec<UpdateSeenOf<G>>, ReplayErrorOf<G>> {
+        self.session.updates_for(Viewer::Seat(seat), since)
     }
 
     /// The seat `player` holds.
