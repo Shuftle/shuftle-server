@@ -692,6 +692,8 @@ dependencies = [
  "test-utils",
  "thiserror",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
  "toml",
  "tonic",
  "tonic-prost",
@@ -2273,6 +2275,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "identity",
  "jsonwebtoken",
  "pkcs8",
  "proptest",
@@ -2728,6 +2731,7 @@ name = "valkey"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "identity",
  "prost",
  "proto",
  "redis",

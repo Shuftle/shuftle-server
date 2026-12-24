@@ -25,9 +25,12 @@ use shuftlib::{
 use tables::{NewTable, Table};
 use test_utils::{
     Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
-    spawn_server, spawn_server_with_failpoints, test_store, unshuffled_deal,
+    spawn_server, spawn_server_until, spawn_server_with_failpoints, test_store, unshuffled_deal,
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep, timeout},
+};
 use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue};
 use uuid::Uuid;
 use valkey::AnyTable;
@@ -878,4 +881,35 @@ fn subscribing_to_a_finished_game_ends_after_what_was_missed() -> anyhow::Result
             Ok(())
         },
     )
+}
+
+#[tokio::test]
+async fn a_subscription_ends_as_unavailable_when_the_server_shuts_down() -> anyhow::Result<()> {
+    let (shut_down, shutdown) = oneshot::channel::<()>();
+    let address = spawn_server_until(async {
+        // A dropped sender shuts the server down too.
+        shutdown.await.ok();
+    })
+    .await?;
+    let table = NewTable::<Tressette>::new(Config::default(), seating(Seat::North)?)?;
+    let table_id = stored(Table::start(table, unshuffled_deal()?)?).await?;
+    let mut stream = subscription(address, table_id).await??;
+    timeout(STEP_WAIT, stream.message())
+        .await
+        .context("no snapshot")??;
+
+    shut_down
+        .send(())
+        .ok()
+        .context("the server stopped on its own")?;
+
+    let next = timeout(STEP_WAIT, stream.message())
+        .await
+        .context("the stream stayed open")?;
+    ensure!(
+        next.as_ref()
+            .is_err_and(|status| status.code() == Code::Unavailable),
+        "got {next:?}, expected UNAVAILABLE"
+    );
+    Ok(())
 }

@@ -1,14 +1,15 @@
 //! Live state in Valkey: the tables being played.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt::Display, time::Duration};
 
 use anyhow::{Context, bail};
+use identity::PlayerId;
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
 use redis::{
     AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline,
     aio::{ConnectionManager, MultiplexedConnection},
-    streams::{StreamRangeReply, StreamReadOptions, StreamReadReply},
+    streams::{StreamId, StreamMaxlen, StreamRangeReply, StreamReadOptions, StreamReadReply},
 };
 use shuftlib::{
     engine::StepOf,
@@ -26,10 +27,19 @@ const ID_NOT_ABOVE_LAST: &str = "equal or smaller than the target stream top ite
 /// before counting the read as failed.
 const FOLLOW_REPLY_MARGIN: Duration = Duration::from_secs(5);
 
-/// How long, in seconds, a table stays in Valkey after its last write. Games in progress write
-/// far more often, and a player who lost their connection near the end has time to come back
-/// and see the result.
+/// How long, in seconds, a table and its players' records stay in Valkey after their last write.
+/// Games in progress write far more often, and a player who lost their connection near the end
+/// has time to come back and see the result.
 const TABLE_TTL_SECONDS: i64 = 10 * 60;
+
+/// How many entries a player's gameflow stream keeps: only the latest one is current.
+const PLAYER_ENTRIES: usize = 1;
+
+/// The field of a player's gameflow entry naming the table the player is seated at.
+const TABLE_FIELD: &str = "table";
+
+/// The stream entry id below every real one, to read a stream from its start.
+const NO_ENTRY: &str = "0-0";
 
 /// A connection to Valkey, shared by every call and reconnecting on its own.
 #[derive(Clone)]
@@ -53,14 +63,60 @@ impl Store {
     }
 
     /// Opens a connection of its own, named `follow:<id>`, for waiting on new steps at the table
-    /// `id`, since a blocking read holds up every other call on its connection. Each read blocks
-    /// for up to `block`, so a dead connection shows as a read that gets no answer in time.
+    /// `id`. Each read blocks for up to `block`, so a dead connection shows as a read that gets
+    /// no answer in time.
     ///
     /// # Errors
     ///
     /// Returns the error that kept the connection from opening, or why Valkey cannot block for
     /// `block`.
     pub async fn follower(&self, id: TableId, block: Duration) -> anyhow::Result<Follower> {
+        let (connection, block_ms) = self.blocking_connection(id, block).await?;
+        Ok(Follower {
+            connection,
+            id,
+            block_ms,
+        })
+    }
+
+    /// Opens a connection of its own, named `follow:<player>`, for following the tables `player`
+    /// is seated at, starting from the current one. Each read blocks for up to `block`, so a dead
+    /// connection shows as a read that gets no answer in time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the connection from opening or the current table from being
+    /// read, or why Valkey cannot block for `block`.
+    pub async fn player_follower(
+        &self,
+        player: PlayerId,
+        block: Duration,
+    ) -> anyhow::Result<PlayerFollower> {
+        let (mut connection, block_ms) = self.blocking_connection(player, block).await?;
+        let latest: StreamRangeReply = connection
+            .xrevrange_count(player_key(player), "+", "-", PLAYER_ENTRIES)
+            .await
+            .with_context(|| format!("reading the gameflow of player {player}"))?;
+        let mut follower = PlayerFollower {
+            connection,
+            player,
+            block_ms,
+            last_entry: NO_ENTRY.to_owned(),
+            table: None,
+        };
+        if let Some(entry) = latest.ids.first() {
+            follower.take(entry)?;
+        }
+        Ok(follower)
+    }
+
+    /// Opens a connection named `follow:<followed>` for blocking reads, which hold up every other
+    /// call on their connection, and returns it with `block` in milliseconds.
+    async fn blocking_connection(
+        &self,
+        followed: impl Display,
+        block: Duration,
+    ) -> anyhow::Result<(MultiplexedConnection, usize)> {
         let block_ms = usize::try_from(block.as_millis())
             .with_context(|| format!("blocking for {block:?} is too long for Valkey"))?;
         let reply_timeout = block
@@ -71,18 +127,14 @@ impl Store {
             .client
             .get_multiplexed_async_connection_with_config(&config)
             .await
-            .with_context(|| format!("opening a connection to follow table {id}"))?;
+            .with_context(|| format!("opening a connection to follow {followed}"))?;
         redis::cmd("CLIENT")
             .arg("SETNAME")
-            .arg(format!("follow:{id}"))
+            .arg(format!("follow:{followed}"))
             .query_async::<()>(&mut connection)
             .await
-            .with_context(|| format!("naming the connection following table {id}"))?;
-        Ok(Follower {
-            connection,
-            id,
-            block_ms,
-        })
+            .with_context(|| format!("naming the connection following {followed}"))?;
+        Ok((connection, block_ms))
     }
 
     /// Stores `table` under a new id, which it returns.
@@ -120,7 +172,16 @@ impl Store {
             .ignore();
         pipe.add_command(steps_entry(id, StepNo(0), &records))
             .ignore();
-        expire_later(&mut pipe, id);
+        for (player, _) in &seats {
+            pipe.xadd_maxlen(
+                player_key(player),
+                StreamMaxlen::Equals(PLAYER_ENTRIES),
+                "*",
+                &[(TABLE_FIELD, id.to_string())],
+            )
+            .ignore();
+        }
+        expire_later(&mut pipe, id, seats.iter().map(|(player, _)| player));
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
@@ -128,7 +189,7 @@ impl Store {
         Ok(id)
     }
 
-    /// Appends `steps` to the table `id`, right after step `after`.
+    /// Saves the steps `table`, stored under `id`, took after step `after`.
     ///
     /// # Errors
     ///
@@ -138,18 +199,34 @@ impl Store {
         &self,
         id: TableId,
         after: StepNo,
-        steps: AnySteps,
+        table: &AnyTable,
     ) -> Result<(), AppendError> {
-        let records = match steps {
-            AnySteps::Tressette(steps) => {
-                steps.into_iter().map(tressette_record).collect::<Vec<_>>()
-            }
+        let records = match table {
+            AnyTable::Tressette(table) => usize::try_from(after.0)
+                .ok()
+                .and_then(|after| table.log().get(after..))
+                .with_context(|| {
+                    format!(
+                        "table {id} should hold the step {} it was loaded at. This is a bug.",
+                        after.0
+                    )
+                })
+                .map_err(AppendError::Internal)?
+                .iter()
+                .cloned()
+                .map(tressette_record)
+                .collect::<Vec<_>>(),
         };
         let mut pipe = redis::pipe();
         pipe.atomic()
             .add_command(steps_entry(id, after, &records))
             .ignore();
-        expire_later(&mut pipe, id);
+        let AnyTable::Tressette(table) = table;
+        expire_later(
+            &mut pipe,
+            id,
+            table.seats().iter().map(|&(_, player)| player),
+        );
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
@@ -226,10 +303,82 @@ impl Follower {
     }
 }
 
-/// Adds to `pipe` the commands setting every key of the table `id` to expire `TABLE_TTL_SECONDS`
-/// from now.
-fn expire_later(pipe: &mut Pipeline, id: TableId) {
-    for key in [config_key(id), seats_key(id), steps_key(id)] {
+/// A connection following the tables a player is seated at.
+pub struct PlayerFollower {
+    connection: MultiplexedConnection,
+    /// The player followed.
+    player: PlayerId,
+    /// How long each read blocks, in milliseconds.
+    block_ms: usize,
+    /// The id of the last gameflow entry read.
+    last_entry: String,
+    /// The table that entry names.
+    table: Option<TableId>,
+}
+
+impl PlayerFollower {
+    /// The table the player was last seated at, if any.
+    #[must_use]
+    pub const fn table(&self) -> Option<TableId> {
+        self.table
+    }
+
+    /// Waits until the player is seated again or, when `after` is given, until the current table
+    /// holds steps after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering.
+    pub async fn wait_for_change(&mut self, after: Option<StepNo>) -> anyhow::Result<()> {
+        let options = StreamReadOptions::default().block(self.block_ms);
+        let player_stream = player_key(self.player);
+        let mut keys = vec![player_stream.clone()];
+        let mut ids = vec![self.last_entry.clone()];
+        if let Some((table, after)) = self.table.zip(after) {
+            keys.push(steps_key(table));
+            ids.push(format!("{}-0", after.0));
+        }
+        loop {
+            let reply: Option<StreamReadReply> = self
+                .connection
+                .xread_options(&keys, &ids, &options)
+                .await
+                .with_context(|| format!("waiting on the gameflow of player {}", self.player))?;
+            let Some(reply) = reply.filter(|reply| !reply.keys.is_empty()) else {
+                continue;
+            };
+            let seated = reply
+                .keys
+                .into_iter()
+                .filter(|stream| stream.key == player_stream)
+                .flat_map(|stream| stream.ids)
+                .last();
+            if let Some(entry) = seated {
+                self.take(&entry)?;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Moves on to `entry`, the latest of the player's gameflow.
+    fn take(&mut self, entry: &StreamId) -> anyhow::Result<()> {
+        let player = self.player;
+        let table = entry.get::<String>(TABLE_FIELD).with_context(|| {
+            format!("the gameflow of player {player} should name a table. This is a bug.")
+        })?;
+        self.table = Some(table.parse().with_context(|| {
+            format!("the stored table {table:?} should be a table id. This is a bug.")
+        })?);
+        self.last_entry.clone_from(&entry.id);
+        Ok(())
+    }
+}
+
+/// Adds to `pipe` the commands setting every key of the table `id` and the records of its
+/// `players` to expire `TABLE_TTL_SECONDS` from now.
+fn expire_later(pipe: &mut Pipeline, id: TableId, players: impl Iterator<Item = impl Display>) {
+    let table_keys = [config_key(id), seats_key(id), steps_key(id)];
+    for key in table_keys.into_iter().chain(players.map(player_key)) {
         pipe.expire(key, TABLE_TTL_SECONDS).ignore();
     }
 }
@@ -248,6 +397,11 @@ fn seats_key(id: TableId) -> String {
 /// the number of its first step and its fields the steps, named by step number.
 fn steps_key(id: TableId) -> String {
     format!("table:{id}:steps")
+}
+
+/// The key of the stream holding what `player` is doing: each entry replaces the one before.
+fn player_key(player: impl Display) -> String {
+    format!("player:{player}:gameflow")
 }
 
 /// The table stored as the encoded `config`, `seats` by player, and `steps`.
@@ -355,12 +509,6 @@ pub enum LoadError {
     /// Valkey failed or holds data the server cannot read.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),
-}
-
-/// Steps taken at a table, in any game the server plays.
-pub enum AnySteps {
-    /// Steps of a game of tressette.
-    Tressette(Vec<StepOf<Tressette>>),
 }
 
 /// A table in play, in any game the server plays.
