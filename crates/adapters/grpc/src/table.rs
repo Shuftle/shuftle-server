@@ -9,9 +9,9 @@ use anyhow::{Context, anyhow};
 use fail_parallel::FailPointRegistry;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
-    ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
-    ListActiveTablesResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View,
-    action, subscribe_response::Kind, table_service_server::TableService, update, view::Game,
+    ActRequest, ActResponse, LeaveTableRequest, LeaveTableResponse, RejoinTableRequest,
+    RejoinTableResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View, action,
+    subscribe_response::Kind, table_service_server::TableService, update, view::Game,
 };
 use shuftlib::{
     rand::{
@@ -119,20 +119,18 @@ impl TableService for Tables {
         Ok(Response::new(ActResponse {}))
     }
 
-    async fn forfeit(
+    async fn leave_table(
         &self,
-        _request: Request<ForfeitRequest>,
-    ) -> Result<Response<ForfeitResponse>, Status> {
-        Err(Status::unimplemented("Forfeit is not implemented yet"))
+        _request: Request<LeaveTableRequest>,
+    ) -> Result<Response<LeaveTableResponse>, Status> {
+        Err(Status::unimplemented("LeaveTable is not implemented yet"))
     }
 
-    async fn list_active_tables(
+    async fn rejoin_table(
         &self,
-        _request: Request<ListActiveTablesRequest>,
-    ) -> Result<Response<ListActiveTablesResponse>, Status> {
-        Err(Status::unimplemented(
-            "ListActiveTables is not implemented yet",
-        ))
+        _request: Request<RejoinTableRequest>,
+    ) -> Result<Response<RejoinTableResponse>, Status> {
+        Err(Status::unimplemented("RejoinTable is not implemented yet"))
     }
 }
 
