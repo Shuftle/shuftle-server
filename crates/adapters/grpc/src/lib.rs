@@ -2,6 +2,7 @@
 
 mod auth;
 pub mod config;
+mod gameflow;
 mod matchmaking;
 mod table;
 
@@ -14,10 +15,13 @@ use auth::AuthLayer;
 use config::{Auth, Cors};
 #[cfg(feature = "testing")]
 use fail_parallel::FailPointRegistry;
+use gameflow::Gameflows;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
+use identity::PlayerId;
 use matchmaking::Matchmaking;
 use proto::{
     PROTOCOL_VERSION,
+    shuftle::gameflow::v1alpha1::gameflow_service_server::GameflowServiceServer,
     shuftle::matchmaking::v1alpha1::matchmaking_service_server::MatchmakingServiceServer,
     shuftle::table::v1alpha1::table_service_server::TableServiceServer,
     shuftle::version::v1::{
@@ -27,6 +31,7 @@ use proto::{
 };
 use table::Tables;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response, Status,
     transport::{Server, server::TcpIncoming},
@@ -56,6 +61,13 @@ const EXPOSED_HEADERS: [HeaderName; 3] = [
     HeaderName::from_static("grpc-status-details-bin"),
 ];
 
+/// How long one wait for changes blocks in Valkey. A finite wait lets a dead connection show as a
+/// read that gets no answer in time.
+const FOLLOW_BLOCK: Duration = Duration::from_secs(10);
+
+/// How many messages wait for a stream's reader before the server waits too.
+const SUBSCRIBER_BUFFER: usize = 16;
+
 /// Serves every service on `listener`, over gRPC and gRPC-Web to the browser pages `cors` allows,
 /// until `shutdown` completes, keeping live state in `store`. Calls outside the public services
 /// need a token `auth` accepts.
@@ -72,6 +84,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let tables = Tables {
         store,
+        shutdown: CancellationToken::new(),
         #[cfg(feature = "testing")]
         failpoints: Arc::new(FailPointRegistry::new()),
     };
@@ -92,7 +105,12 @@ pub async fn serve_with_failpoints(
     failpoints: Arc<FailPointRegistry>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
-    serve_tables(listener, cors, auth, Tables { store, failpoints }, shutdown).await
+    let tables = Tables {
+        store,
+        failpoints,
+        shutdown: CancellationToken::new(),
+    };
+    serve_tables(listener, cors, auth, tables, shutdown).await
 }
 
 /// Serves like [`serve`], answering table calls with `tables`.
@@ -103,6 +121,15 @@ async fn serve_tables(
     tables: Tables,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
+    // Streams that would not end by themselves watch this to end, so the server can stop.
+    let stopping = tables.shutdown.clone();
+    let shutdown = {
+        let stopping = stopping.clone();
+        async move {
+            shutdown.await;
+            stopping.cancel();
+        }
+    };
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -110,6 +137,10 @@ async fn serve_tables(
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
         .add_service(VersionServiceServer::new(Version))
         .add_service(MatchmakingServiceServer::new(Matchmaking))
+        .add_service(GameflowServiceServer::new(Gameflows {
+            store: tables.store.clone(),
+            shutdown: stopping,
+        }))
         .add_service(TableServiceServer::new(tables));
     #[cfg(feature = "dev")]
     let router = router.add_service(
@@ -169,6 +200,34 @@ impl VersionService for Version {
             version: Some(version),
         }))
     }
+}
+
+/// The gRPC status for `error`, a failure the caller can do nothing about.
+fn internal_status(_error: anyhow::Error) -> Status {
+    Status::internal("internal server error")
+}
+
+/// The player making `request`, as the authentication layer found it in the access token.
+fn caller<T>(request: &Request<T>) -> Result<PlayerId, Status> {
+    request
+        .extensions()
+        .get::<PlayerId>()
+        .copied()
+        .context(
+            "the authentication layer should have stored the caller's player id. This is a bug.",
+        )
+        .map_err(internal_status)
+}
+/// The gRPC status ending a stream because the server is shutting down.
+fn shutting_down_status() -> Status {
+    Status::unavailable("the server is shutting down, reconnect")
+}
+
+/// The number of the last of `steps` steps.
+fn step_no(steps: usize) -> Result<u64, Status> {
+    u64::try_from(steps)
+        .with_context(|| format!("{steps} steps should fit a u64. This is a bug."))
+        .map_err(internal_status)
 }
 
 /// Names of the fail points tests can pause the server at.

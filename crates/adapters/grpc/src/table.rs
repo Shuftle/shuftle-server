@@ -1,17 +1,17 @@
 //! Tables: seated players follow and play their games.
 
+use std::fmt;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::{fmt, time::Duration};
 
 use anyhow::{Context, anyhow};
 #[cfg(feature = "testing")]
 use fail_parallel::FailPointRegistry;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
-    ActRequest, ActResponse, ForfeitRequest, ForfeitResponse, ListActiveTablesRequest,
-    ListActiveTablesResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View,
-    action, subscribe_response::Kind, table_service_server::TableService, update, view::Game,
+    ActRequest, ActResponse, LeaveTableRequest, LeaveTableResponse, RejoinTableRequest,
+    RejoinTableResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View, action,
+    subscribe_response::Kind, table_service_server::TableService, update, view::Game,
 };
 use shuftlib::{
     rand::{
@@ -22,23 +22,23 @@ use shuftlib::{
 };
 use tables::{ActError, Acted, Move, NotSeated, StepNo, Table, TableId};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response, Status,
     codegen::{BoxStream, tokio_stream::wrappers::ReceiverStream},
 };
-use valkey::{AnySteps, AnyTable, AppendError, Follower, LoadError, Store};
+use valkey::{AnyTable, AppendError, Follower, LoadError, Store};
 
-/// How long one wait for new steps blocks in Valkey. A finite wait lets a dead connection show
-/// as a read that gets no answer in time.
-const FOLLOW_BLOCK: Duration = Duration::from_secs(10);
-
-/// How many messages wait for a subscriber to read them before the server waits too.
-const SUBSCRIBER_BUFFER: usize = 16;
+use crate::{
+    FOLLOW_BLOCK, SUBSCRIBER_BUFFER, caller, internal_status, shutting_down_status, step_no,
+};
 
 /// Answers table calls from the tables kept in `store`.
 pub struct Tables {
     /// Where the tables are kept.
     pub store: Store,
+    /// Cancelled when the server shuts down.
+    pub shutdown: CancellationToken,
     /// The fail points tests can pause these calls at.
     #[cfg(feature = "testing")]
     pub failpoints: Arc<FailPointRegistry>,
@@ -92,6 +92,7 @@ impl TableService for Tables {
             seat,
             first,
             sender,
+            self.shutdown.clone(),
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
@@ -119,20 +120,18 @@ impl TableService for Tables {
         Ok(Response::new(ActResponse {}))
     }
 
-    async fn forfeit(
+    async fn leave_table(
         &self,
-        _request: Request<ForfeitRequest>,
-    ) -> Result<Response<ForfeitResponse>, Status> {
-        Err(Status::unimplemented("Forfeit is not implemented yet"))
+        _request: Request<LeaveTableRequest>,
+    ) -> Result<Response<LeaveTableResponse>, Status> {
+        Err(Status::unimplemented("LeaveTable is not implemented yet"))
     }
 
-    async fn list_active_tables(
+    async fn rejoin_table(
         &self,
-        _request: Request<ListActiveTablesRequest>,
-    ) -> Result<Response<ListActiveTablesResponse>, Status> {
-        Err(Status::unimplemented(
-            "ListActiveTables is not implemented yet",
-        ))
+        _request: Request<RejoinTableRequest>,
+    ) -> Result<Response<RejoinTableResponse>, Status> {
+        Err(Status::unimplemented("RejoinTable is not implemented yet"))
     }
 }
 
@@ -179,10 +178,10 @@ impl Tables {
                     crate::test_utils::ACT_BEFORE_SAVE
                 );
                 match acted {
-                    Acted::Taken(steps) => {
+                    Acted::Taken(_) => {
                         match self
                             .store
-                            .append(id, step_no, AnySteps::Tressette(steps))
+                            .append(id, step_no, &AnyTable::Tressette(table))
                             .await
                         {
                             Ok(()) => Ok(Attempt::Done),
@@ -206,6 +205,7 @@ async fn follow(
     seat: Seat,
     mut steps: NewSteps,
     sender: mpsc::Sender<Result<SubscribeResponse, Status>>,
+    shutdown: CancellationToken,
 ) {
     loop {
         for kind in steps.messages {
@@ -222,6 +222,11 @@ async fn follow(
         }
         let next = tokio::select! {
             () = sender.closed() => return,
+            () = shutdown.cancelled() => {
+                // The subscriber may have left already: there is no one else to tell.
+                sender.send(Err(shutting_down_status())).await.ok();
+                return;
+            }
             next = next_steps(&store, &mut follower, id, seat, steps.last) => next,
         };
         match next {
@@ -293,30 +298,6 @@ fn load_status(error: LoadError) -> Status {
         LoadError::NotFound => Status::not_found("no such table"),
         LoadError::Internal(error) => internal_status(error),
     }
-}
-
-/// The gRPC status for `error`, a failure the caller can do nothing about.
-fn internal_status(_error: anyhow::Error) -> Status {
-    Status::internal("internal server error")
-}
-
-/// The player making `request`, as the authentication layer found it in the access token.
-fn caller<T>(request: &Request<T>) -> Result<PlayerId, Status> {
-    request
-        .extensions()
-        .get::<PlayerId>()
-        .copied()
-        .context(
-            "the authentication layer should have stored the caller's player id. This is a bug.",
-        )
-        .map_err(internal_status)
-}
-
-/// The number of the last of `steps` steps.
-fn step_no(steps: usize) -> Result<u64, Status> {
-    u64::try_from(steps)
-        .with_context(|| format!("{steps} steps should fit a u64. This is a bug."))
-        .map_err(internal_status)
 }
 
 /// The table named by `id`, as the caller sent it.

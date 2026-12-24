@@ -38,6 +38,8 @@ semver = "1"
 
 # Runtime.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["time"] }
+tokio-util = "0.7"
 
 # Test clients.
 aws-lc-rs = "1"

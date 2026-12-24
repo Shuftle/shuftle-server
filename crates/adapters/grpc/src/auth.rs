@@ -119,6 +119,8 @@ fn validation(auth: &Auth) -> Validation {
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[&auth.issuer]);
     validation.set_audience(&[&auth.audience]);
+    // set_issuer and set_audience only check a claim the token carries.
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation
 }
 

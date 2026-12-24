@@ -24,7 +24,7 @@
       in
       with pkgs;
       {
-        devShells.default = mkShell {
+        devShells.default = mkShell ({
           buildInputs = [
             bacon
             cargo-deny
@@ -32,8 +32,10 @@
             cargo-mutants
             rust-analyzer
             rust-bin.stable.latest.default
-          ];
-        };
+          ] ++ lib.optionals stdenv.hostPlatform.isLinux [ mold ];
+        } // lib.optionalAttrs stdenv.hostPlatform.isLinux {
+          "CARGO_TARGET_${stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" = "-C link-arg=-fuse-ld=mold";
+        });
       }
     );
 }

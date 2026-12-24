@@ -28,6 +28,7 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
+use identity::PlayerId;
 use jsonwebtoken::{
     Algorithm, EncodingKey, Header,
     jwk::{
@@ -44,6 +45,7 @@ use redis::{AsyncCommands, aio::MultiplexedConnection};
 use serde::{Deserialize, Serialize};
 use shuftlib::{
     cards::deck::Deck,
+    engine::Session,
     tressette::{self, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
 };
 use tables::{NewTable, Table};
@@ -70,7 +72,7 @@ pub async fn spawn_server() -> anyhow::Result<SocketAddr> {
 /// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
-    spawn(cors, keys.url().clone()).await
+    spawn(cors, keys.url().clone(), future::pending()).await
 }
 
 /// Starts the server on a free port of this machine, trusting the keys published at `jwks_url`,
@@ -85,8 +87,25 @@ pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr
             allowed_origins: Vec::new(),
         },
         jwks_url.clone(),
+        future::pending(),
     )
     .await
+}
+
+/// Starts the server on a free port of this machine, shutting down when `shutdown` completes, and
+/// returns its address.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_until(
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<SocketAddr> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let cors = Cors {
+        allowed_origins: Vec::new(),
+    };
+    spawn(cors, keys.url().clone(), shutdown).await
 }
 
 /// Starts the server on a free port of this machine, pausing at the fail points configured in
@@ -116,7 +135,11 @@ pub async fn spawn_server_with_failpoints(
 
 /// Starts the server on a free port of this machine with `cors`, trusting the keys published at
 /// `jwks_url`, keeping live state in the test Valkey, and returns its address.
-async fn spawn(cors: Cors, jwks_url: Url) -> anyhow::Result<SocketAddr> {
+async fn spawn(
+    cors: Cors,
+    jwks_url: Url,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(grpc::serve(
@@ -124,7 +147,7 @@ async fn spawn(cors: Cors, jwks_url: Url) -> anyhow::Result<SocketAddr> {
         cors,
         test_auth(jwks_url)?,
         test_store().await?,
-        future::pending(),
+        shutdown,
     ));
     Ok(address)
 }
@@ -192,6 +215,36 @@ pub async fn table_key_ttls(table_id: &str) -> anyhow::Result<Vec<(String, i64)>
         ttls.push((key, ttl));
     }
     Ok(ttls)
+}
+
+/// The seconds the gameflow record of `player` has left, as Valkey's `TTL` reports them: `-1`
+/// for a record that never expires, `-2` for a missing one.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn player_record_ttl(player: PlayerId) -> anyhow::Result<i64> {
+    let mut connection = test_valkey().await?;
+    let key = format!("player:{player}:gameflow");
+    connection
+        .ttl(&key)
+        .await
+        .with_context(|| format!("reading the time {key} has left"))
+}
+
+/// Sets the gameflow record of `player` to expire after `seconds`.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn set_player_record_ttl(player: PlayerId, seconds: i64) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    let key = format!("player:{player}:gameflow");
+    let () = connection
+        .expire(&key, seconds)
+        .await
+        .with_context(|| format!("setting {key} to expire"))?;
+    Ok(())
 }
 
 /// Sets every key of the table `table_id` to expire after `seconds`.
@@ -405,6 +458,22 @@ impl TestKey {
         self.sign_naming(self, claims)
     }
 
+    /// Signs `claims` as RS256 without the claim named `claim`, naming this key in the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the token from being signed.
+    pub fn sign_without(&self, claims: &Claims, claim: &str) -> anyhow::Result<String> {
+        let mut claims = serde_json::to_value(claims)?;
+        claims
+            .as_object_mut()
+            .context("claims should serialize to an object")?
+            .remove(claim);
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid.clone_from(&self.jwk.common.key_id);
+        Ok(jsonwebtoken::encode(&header, &claims, &self.encoding)?)
+    }
+
     /// Signs `claims` as RS256 with this key, naming `named` in the header.
     ///
     /// # Errors
@@ -613,6 +682,19 @@ pub fn unshuffled_deal() -> anyhow::Result<Deal> {
         west: hand()?,
     };
     Ok(Deal::new(Seat::North, hands)?)
+}
+
+/// A table at the game `session` has reached, with `players` seated.
+///
+/// # Errors
+///
+/// Returns why the table could not be set up.
+pub fn table_at(
+    players: &[(Seat, PlayerId)],
+    session: &Session<Tressette>,
+) -> anyhow::Result<Table<Tressette>> {
+    let table = NewTable::new(*session.config(), players.to_vec())?;
+    Ok(Table::replay(table, session.log().to_vec())?)
 }
 
 /// A table just after the unshuffled deal, with default rules and a random player in every seat.

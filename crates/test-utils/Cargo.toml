@@ -21,6 +21,7 @@ pkcs8.workspace = true
 proptest.workspace = true
 redis.workspace = true
 serde.workspace = true
+identity.workspace = true
 serde_json.workspace = true
 shuftlib.workspace = true
 tables.workspace = true
