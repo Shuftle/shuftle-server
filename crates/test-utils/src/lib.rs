@@ -405,6 +405,22 @@ impl TestKey {
         self.sign_naming(self, claims)
     }
 
+    /// Signs `claims` as RS256 without the claim named `claim`, naming this key in the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the token from being signed.
+    pub fn sign_without(&self, claims: &Claims, claim: &str) -> anyhow::Result<String> {
+        let mut claims = serde_json::to_value(claims)?;
+        claims
+            .as_object_mut()
+            .context("claims should serialize to an object")?
+            .remove(claim);
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid.clone_from(&self.jwk.common.key_id);
+        Ok(jsonwebtoken::encode(&header, &claims, &self.encoding)?)
+    }
+
     /// Signs `claims` as RS256 with this key, naming `named` in the header.
     ///
     /// # Errors

@@ -110,6 +110,18 @@ async fn refuses_tokens_with_a_bad_signature() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn refuses_tokens_missing_the_issuer_or_audience() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    for claim in ["iss", "aud"] {
+        let token = TestKey::published()?.sign_without(&Claims::valid(PLAYER)?, claim)?;
+        ensure_refused(address, &token)
+            .await
+            .with_context(|| format!("without {claim}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn accepts_keys_published_after_start() -> anyhow::Result<()> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
     let address = spawn_server_with_keys(keys.url()).await?;
