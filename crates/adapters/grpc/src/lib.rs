@@ -30,6 +30,7 @@ use proto::{
     },
 };
 use table::Tables;
+use tables::TableId;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -38,7 +39,7 @@ use tonic::{
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use valkey::Store;
+use valkey::{AnyTable, LoadError, Store};
 
 /// How long browsers may reuse a preflight's answer: a day, as tonic-web's former built-in CORS
 /// support used. Browsers may cap it lower.
@@ -136,7 +137,9 @@ async fn serve_tables(
         .layer(GrpcWebLayer::new())
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
         .add_service(VersionServiceServer::new(Version))
-        .add_service(MatchmakingServiceServer::new(Matchmaking))
+        .add_service(MatchmakingServiceServer::new(Matchmaking {
+            store: tables.store.clone(),
+        }))
         .add_service(GameflowServiceServer::new(Gameflows {
             store: tables.store.clone(),
             shutdown: stopping,
@@ -221,6 +224,17 @@ fn caller<T>(request: &Request<T>) -> Result<PlayerId, Status> {
 /// The gRPC status ending a stream because the server is shutting down.
 fn shutting_down_status() -> Status {
     Status::unavailable("the server is shutting down, reconnect")
+}
+
+/// The game at table `id`, unless it is over or the table is gone.
+async fn unfinished_game(store: &Store, id: TableId) -> Result<Option<AnyTable>, Status> {
+    match store.load_table(id).await {
+        Ok(AnyTable::Tressette(table)) => {
+            Ok((!table.is_over()).then_some(AnyTable::Tressette(table)))
+        }
+        Err(LoadError::NotFound) => Ok(None),
+        Err(LoadError::Internal(error)) => Err(internal_status(error)),
+    }
 }
 
 /// The number of the last of `steps` steps.

@@ -6,13 +6,13 @@ use anyhow::Context;
 use identity::PlayerId;
 use proto::shuftle::{
     gameflow::v1alpha1::{
-        Gameflow, Heartbeat, Idle, InGame, WatchGameflowRequest, WatchGameflowResponse,
+        Gameflow, Heartbeat, Idle, InGame, Queued, WatchGameflowRequest, WatchGameflowResponse,
         gameflow::Phase, gameflow_service_server::GameflowService, watch_gameflow_response::Kind,
     },
     table::v1alpha1::{self as table_wire, config, seat},
     tressette::v1alpha1 as tressette_wire,
 };
-use tables::{StepNo, TableId};
+use tables::StepNo;
 use tokio::{
     sync::mpsc,
     time::{Instant, interval_at},
@@ -20,10 +20,11 @@ use tokio::{
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, codegen::BoxStream};
-use valkey::{AnyTable, LoadError, PlayerFollower, Store};
+use valkey::{AnyTable, PlayerFollower, Standing, Store};
 
 use crate::{
     FOLLOW_BLOCK, SUBSCRIBER_BUFFER, caller, internal_status, shutting_down_status, step_no,
+    unfinished_game,
 };
 
 /// How often a watch sends a keep-alive: well within the 5 minutes after which a proxy such as
@@ -47,12 +48,12 @@ impl GameflowService for Gameflows {
         request: Request<WatchGameflowRequest>,
     ) -> Result<Response<Self::WatchGameflowStream>, Status> {
         let player = caller(&request)?;
-        let follower = self
+        let mut follower = self
             .store
             .player_follower(player, FOLLOW_BLOCK)
             .await
             .map_err(internal_status)?;
-        let first = phase(&self.store, player, follower.table()).await?;
+        let first = phase(&self.store, player, &mut follower).await?;
         let (sender, receiver) = mpsc::channel(SUBSCRIBER_BUFFER);
         tokio::spawn(watch(
             self.store.clone(),
@@ -84,7 +85,7 @@ fn keep_alive(
 }
 
 /// Sends `next` to the watcher at `sender`, then every later phase of `player`, until one cannot
-/// be sent.
+/// be sent. A watcher who leaves also leaves the queue.
 async fn watch(
     store: Store,
     mut follower: PlayerFollower,
@@ -102,32 +103,34 @@ async fn watch(
                 })),
             };
             if sender.send(Ok(message)).await.is_err() {
-                return;
+                break;
             }
             sent = Some(next.phase);
         }
         let waited = tokio::select! {
-            () = sender.closed() => return,
-            () = shutdown.cancelled() => {
-                // The watcher may have left already: there is no one else to tell.
-                sender.send(Err(shutting_down_status())).await.ok();
-                return;
-            }
-            waited = follower.wait_for_change(next.steps) => waited,
+            () = sender.closed() => None,
+            () = shutdown.cancelled() => Some(Err(shutting_down_status())),
+            waited = follower.wait_for_change(next.steps) => Some(waited.map_err(internal_status)),
+        };
+        let Some(waited) = waited else {
+            break;
         };
         let changed = match waited {
-            Ok(()) => phase(&store, player, follower.table()).await,
-            Err(error) => Err(internal_status(error)),
+            Ok(()) => phase(&store, player, &mut follower).await,
+            Err(status) => Err(status),
         };
         match changed {
             Ok(changed) => next = changed,
             Err(status) => {
-                // The watcher may have left already: there is no one else to tell.
+                // The watcher may have left already: there is no one else to tell. The player
+                // keeps their place in the queue, to come back to.
                 sender.send(Err(status)).await.ok();
                 return;
             }
         }
     }
+    // Should Valkey not answer, the player's presence expires on its own.
+    follower.close().await.ok();
 }
 
 /// What a player is doing, and how far into their game that was read.
@@ -148,21 +151,32 @@ impl Seen {
     };
 }
 
-/// What `player`, last seated at `table`, is doing now.
-async fn phase(store: &Store, player: PlayerId, table: Option<TableId>) -> Result<Seen, Status> {
-    let Some(id) = table else {
-        return Ok(Seen::IDLE);
+/// What `player`, followed by `follower`, is doing now.
+async fn phase(
+    store: &Store,
+    player: PlayerId,
+    follower: &mut PlayerFollower,
+) -> Result<Seen, Status> {
+    let queued = match follower.standing().await.map_err(internal_status)? {
+        Standing::Replaced => {
+            return Err(Status::aborted("you are connected on another device"));
+        }
+        Standing::Current { queued } => queued,
     };
-    let table = match store.load_table(id).await {
-        Ok(table) => table,
-        Err(LoadError::NotFound) => return Ok(Seen::IDLE),
-        Err(LoadError::Internal(error)) => return Err(internal_status(error)),
+    let seated = match follower.table() {
+        Some(id) => unfinished_game(store, id).await?.map(|game| (id, game)),
+        None => None,
     };
-    match table {
+    let Some((id, game)) = seated else {
+        return Ok(queued.map_or(Seen::IDLE, |config| Seen {
+            phase: Phase::Queued(Queued {
+                config: Some(config),
+            }),
+            steps: None,
+        }));
+    };
+    match game {
         AnyTable::Tressette(table) => {
-            if table.is_over() {
-                return Ok(Seen::IDLE);
-            }
             let seat = table
                 .seat_of(player)
                 .ok()

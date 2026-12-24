@@ -1,4 +1,6 @@
-//! Live state in Valkey: the tables being played.
+//! Live state in Valkey: the tables being played and what each player is doing.
+
+mod queue;
 
 use std::{collections::HashMap, fmt::Display, time::Duration};
 
@@ -18,6 +20,9 @@ use shuftlib::{
 use tables::{NewTable, StepNo, Table, TableId};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
+
+pub use queue::EnqueueError;
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -37,6 +42,13 @@ const PLAYER_ENTRIES: usize = 1;
 
 /// The field of a player's gameflow entry naming the table the player is seated at.
 const TABLE_FIELD: &str = "table";
+
+/// How many of a follower's reads a player's presence outlasts, so that one slow round trip does
+/// not count the player as gone.
+const PRESENCE_READS: u64 = 3;
+
+/// The field of an entry in a player's changes stream. Only the entry's arrival matters.
+const CHANGE_FIELD: &str = "change";
 
 /// The stream entry id below every real one, to read a stream from its start.
 const NO_ENTRY: &str = "0-0";
@@ -79,35 +91,75 @@ impl Store {
         })
     }
 
-    /// Opens a connection of its own, named `follow:<player>`, for following the tables `player`
-    /// is seated at, starting from the current one. Each read blocks for up to `block`, so a dead
-    /// connection shows as a read that gets no answer in time.
+    /// Makes the caller the one follower of `player`, ending any other, and opens a connection of
+    /// its own, named `follow:<player>`, for following what `player` does. Each read blocks for up
+    /// to `block`, so a dead connection shows as a read that gets no answer in time. The player
+    /// counts as connected while the follower is waited on.
     ///
     /// # Errors
     ///
-    /// Returns the error that kept the connection from opening or the current table from being
-    /// read, or why Valkey cannot block for `block`.
+    /// Returns the error that kept the connection from opening or Valkey from answering, or why
+    /// Valkey cannot block for `block`.
     pub async fn player_follower(
         &self,
         player: PlayerId,
         block: Duration,
     ) -> anyhow::Result<PlayerFollower> {
         let (mut connection, block_ms) = self.blocking_connection(player, block).await?;
-        let latest: StreamRangeReply = connection
-            .xrevrange_count(player_key(player), "+", "-", PLAYER_ENTRIES)
+        let presence_ms = u64::try_from(block.as_millis())
+            .ok()
+            .and_then(|block_ms| block_ms.checked_mul(PRESENCE_READS))
+            .with_context(|| format!("blocking for {block:?} is too long for a presence"))?;
+        let watch = Uuid::new_v4().to_string();
+        let (last_change,): (String,) = redis::pipe()
+            .atomic()
+            .cmd("SET")
+            .arg(watch_key(player))
+            .arg(&watch)
+            .arg("PX")
+            .arg(presence_ms)
+            .ignore()
+            .xadd_maxlen(
+                changes_key(player),
+                StreamMaxlen::Equals(PLAYER_ENTRIES),
+                "*",
+                &[(CHANGE_FIELD, "watch")],
+            )
+            .cmd("PEXPIRE")
+            .arg(changes_key(player))
+            .arg(presence_ms)
+            .ignore()
+            .query_async(&mut connection)
             .await
-            .with_context(|| format!("reading the gameflow of player {player}"))?;
+            .with_context(|| format!("registering a follower of player {player}"))?;
         let mut follower = PlayerFollower {
             connection,
+            shared: self.connection.clone(),
             player,
+            watch,
             block_ms,
+            presence_ms,
+            last_change,
             last_entry: NO_ENTRY.to_owned(),
             table: None,
         };
-        if let Some(entry) = latest.ids.first() {
-            follower.take(entry)?;
+        if let Some(entry) = latest_seating(&mut follower.connection, player).await? {
+            follower.take(&entry)?;
         }
         Ok(follower)
+    }
+
+    /// The table `player` was last seated at, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering, or why its record cannot be read.
+    pub async fn seated_table(&self, player: PlayerId) -> anyhow::Result<Option<TableId>> {
+        let mut connection = self.connection.clone();
+        latest_seating(&mut connection, player)
+            .await?
+            .map(|entry| seating_table(player, &entry))
+            .transpose()
     }
 
     /// Opens a connection named `follow:<followed>` for blocking reads, which hold up every other
@@ -306,10 +358,18 @@ impl Follower {
 /// A connection following the tables a player is seated at.
 pub struct PlayerFollower {
     connection: MultiplexedConnection,
+    /// The connection every call shares, free while `connection` blocks.
+    shared: ConnectionManager,
     /// The player followed.
     player: PlayerId,
+    /// Tells this follower apart from others of the same player.
+    watch: String,
     /// How long each read blocks, in milliseconds.
     block_ms: usize,
+    /// How long the player counts as connected after the follower last read, in milliseconds.
+    presence_ms: u64,
+    /// The id of the last changes entry read.
+    last_change: String,
     /// The id of the last gameflow entry read.
     last_entry: String,
     /// The table that entry names.
@@ -323,8 +383,8 @@ impl PlayerFollower {
         self.table
     }
 
-    /// Waits until the player is seated again or, when `after` is given, until the current table
-    /// holds steps after it.
+    /// Waits until something about the player changes or, when `after` is given, until the current
+    /// table holds steps after it.
     ///
     /// # Errors
     ///
@@ -332,13 +392,15 @@ impl PlayerFollower {
     pub async fn wait_for_change(&mut self, after: Option<StepNo>) -> anyhow::Result<()> {
         let options = StreamReadOptions::default().block(self.block_ms);
         let player_stream = player_key(self.player);
-        let mut keys = vec![player_stream.clone()];
-        let mut ids = vec![self.last_entry.clone()];
+        let changes_stream = changes_key(self.player);
+        let mut keys = vec![player_stream.clone(), changes_stream.clone()];
+        let mut ids = vec![self.last_entry.clone(), self.last_change.clone()];
         if let Some((table, after)) = self.table.zip(after) {
             keys.push(steps_key(table));
             ids.push(format!("{}-0", after.0));
         }
         loop {
+            self.stay_present().await?;
             let reply: Option<StreamReadReply> = self
                 .connection
                 .xread_options(&keys, &ids, &options)
@@ -347,31 +409,108 @@ impl PlayerFollower {
             let Some(reply) = reply.filter(|reply| !reply.keys.is_empty()) else {
                 continue;
             };
-            let seated = reply
-                .keys
-                .into_iter()
-                .filter(|stream| stream.key == player_stream)
-                .flat_map(|stream| stream.ids)
-                .last();
-            if let Some(entry) = seated {
-                self.take(&entry)?;
+            for stream in reply.keys {
+                let Some(entry) = stream.ids.last() else {
+                    continue;
+                };
+                if stream.key == player_stream {
+                    self.take(entry)?;
+                } else if stream.key == changes_stream {
+                    self.last_change.clone_from(&entry.id);
+                }
             }
             return Ok(());
         }
     }
 
+    /// Whether this is still the player's follower and, if so, what the player is queued for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering, or why the queued rules cannot be read.
+    pub async fn standing(&mut self) -> anyhow::Result<Standing> {
+        let player = self.player;
+        let (watch, queued): (Option<String>, Option<Vec<u8>>) = redis::pipe()
+            .atomic()
+            .get(watch_key(player))
+            .get(queue_key(player))
+            .query_async(&mut self.connection)
+            .await
+            .with_context(|| format!("reading the standing of player {player}"))?;
+        if watch.is_some_and(|watch| watch != self.watch) {
+            return Ok(Standing::Replaced);
+        }
+        let queued = queued
+            .map(|config| {
+                wire::Config::decode(config.as_slice()).context(
+                    "the queued config should decode, as the server wrote it. This is a bug.",
+                )
+            })
+            .transpose()?;
+        Ok(Standing::Current { queued })
+    }
+
+    /// Ends the following: unless a newer follower has taken over, the player counts as gone and
+    /// leaves the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering.
+    pub async fn close(mut self) -> anyhow::Result<()> {
+        queue::end_watch(&mut self.shared, self.player, &self.watch).await
+    }
+
+    /// Keeps the player counted as connected.
+    async fn stay_present(&mut self) -> anyhow::Result<()> {
+        let player = self.player;
+        let mut pipe = redis::pipe();
+        for key in [watch_key(player), queue_key(player), changes_key(player)] {
+            pipe.cmd("PEXPIRE").arg(key).arg(self.presence_ms).ignore();
+        }
+        pipe.query_async(&mut self.connection)
+            .await
+            .with_context(|| format!("keeping player {player} connected"))
+    }
+
     /// Moves on to `entry`, the latest of the player's gameflow.
     fn take(&mut self, entry: &StreamId) -> anyhow::Result<()> {
-        let player = self.player;
-        let table = entry.get::<String>(TABLE_FIELD).with_context(|| {
-            format!("the gameflow of player {player} should name a table. This is a bug.")
-        })?;
-        self.table = Some(table.parse().with_context(|| {
-            format!("the stored table {table:?} should be a table id. This is a bug.")
-        })?);
+        self.table = Some(seating_table(self.player, entry)?);
         self.last_entry.clone_from(&entry.id);
         Ok(())
     }
+}
+
+/// What a follower's player is doing besides sitting at a table.
+pub enum Standing {
+    /// A newer follower has taken over.
+    Replaced,
+    /// This is still the player's follower.
+    Current {
+        /// The game and rules the player is queued for, if queued.
+        queued: Option<wire::Config>,
+    },
+}
+
+/// The latest entry of the gameflow of `player`, if any.
+async fn latest_seating(
+    connection: &mut impl AsyncCommands,
+    player: PlayerId,
+) -> anyhow::Result<Option<StreamId>> {
+    let latest: StreamRangeReply = connection
+        .xrevrange_count(player_key(player), "+", "-", PLAYER_ENTRIES)
+        .await
+        .with_context(|| format!("reading the gameflow of player {player}"))?;
+    Ok(latest.ids.into_iter().next())
+}
+
+/// The table the gameflow `entry` of `player` names.
+fn seating_table(player: PlayerId, entry: &StreamId) -> anyhow::Result<TableId> {
+    let table = entry.get::<String>(TABLE_FIELD).with_context(|| {
+        format!("the gameflow of player {player} should name a table. This is a bug.")
+    })?;
+    table
+        .parse()
+        .with_context(|| format!("the stored table {table:?} should be a table id. This is a bug."))
 }
 
 /// Adds to `pipe` the commands setting every key of the table `id` and the records of its
@@ -402,6 +541,21 @@ fn steps_key(id: TableId) -> String {
 /// The key of the stream holding what `player` is doing: each entry replaces the one before.
 fn player_key(player: impl Display) -> String {
     format!("player:{player}:gameflow")
+}
+
+/// The key naming the follower of `player`, present while the player is connected.
+fn watch_key(player: PlayerId) -> String {
+    format!("player:{player}:watch")
+}
+
+/// The key holding the game and rules `player` is queued for.
+fn queue_key(player: PlayerId) -> String {
+    format!("player:{player}:queue")
+}
+
+/// The key of the stream announcing that the follower or the queue of `player` changed.
+fn changes_key(player: PlayerId) -> String {
+    format!("player:{player}:changes")
 }
 
 /// The table stored as the encoded `config`, `seats` by player, and `steps`.

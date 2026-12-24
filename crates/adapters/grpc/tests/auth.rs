@@ -284,15 +284,15 @@ async fn ensure_unavailable(address: SocketAddr, token: &str) -> anyhow::Result<
 }
 
 /// Fails unless the server at `address` lets a call carrying `token` reach its service. The empty
-/// matchmaking service answers UNIMPLEMENTED once a call gets past authentication.
+/// request names no rules, so the call gets INVALID_ARGUMENT once it is past authentication.
 async fn ensure_accepted(address: SocketAddr, token: &str) -> anyhow::Result<()> {
     let result = enqueue_with_authorization(address, &format!("Bearer {token}")).await?;
 
     ensure!(
         result
             .as_ref()
-            .is_err_and(|status| status.code() == Code::Unimplemented),
-        "got {result:?}, expected the call to reach the service and get UNIMPLEMENTED"
+            .is_err_and(|status| status.code() == Code::InvalidArgument),
+        "got {result:?}, expected the call to reach the service and get INVALID_ARGUMENT"
     );
     Ok(())
 }
