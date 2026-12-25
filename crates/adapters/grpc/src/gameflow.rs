@@ -6,9 +6,11 @@ use anyhow::Context;
 use identity::PlayerId;
 use proto::shuftle::{
     gameflow::v1alpha1::{
-        Gameflow, Heartbeat, Idle, InGame, Queued, WatchGameflowRequest, WatchGameflowResponse,
-        gameflow::Phase, gameflow_service_server::GameflowService, watch_gameflow_response::Kind,
+        Gameflow, Heartbeat, Idle, InGame, MatchProposed, Queued, WatchGameflowRequest,
+        WatchGameflowResponse, gameflow::Phase, gameflow_service_server::GameflowService,
+        watch_gameflow_response::Kind,
     },
+    matchmaking::v1alpha1::ProposalId,
     table::v1alpha1::{self as table_wire, config, seat},
     tressette::v1alpha1 as tressette_wire,
 };
@@ -20,7 +22,7 @@ use tokio::{
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, codegen::BoxStream};
-use valkey::{AnyTable, PlayerFollower, Standing, Store};
+use valkey::{AnyTable, MATCH_PLAYERS, PlayerFollower, Standing, Store};
 
 use crate::{
     FOLLOW_BLOCK, SUBSCRIBER_BUFFER, caller, internal_status, shutting_down_status, step_no,
@@ -157,23 +159,27 @@ async fn phase(
     player: PlayerId,
     follower: &mut PlayerFollower,
 ) -> Result<Seen, Status> {
-    let queued = match follower.standing().await.map_err(internal_status)? {
+    let (queued, offer) = match follower.standing().await.map_err(internal_status)? {
         Standing::Replaced => {
             return Err(Status::aborted("you are connected on another device"));
         }
-        Standing::Current { queued } => queued,
+        Standing::Current { queued, offer } => (queued, offer),
     };
     let seated = match follower.table() {
         Some(id) => unfinished_game(store, id).await?.map(|game| (id, game)),
         None => None,
     };
     let Some((id, game)) = seated else {
-        return Ok(queued.map_or(Seen::IDLE, |config| Seen {
-            phase: Phase::Queued(Queued {
+        let Some(config) = queued else {
+            return Ok(Seen::IDLE);
+        };
+        let phase = match offer {
+            Some(offer) => Phase::MatchProposed(match_proposed(offer)?),
+            None => Phase::Queued(Queued {
                 config: Some(config),
             }),
-            steps: None,
-        }));
+        };
+        return Ok(Seen { phase, steps: None });
     };
     match game {
         AnyTable::Tressette(table) => {
@@ -205,6 +211,19 @@ async fn phase(
             })
         }
     }
+}
+
+/// The phase of a player offered the match `offer`.
+fn match_proposed(offer: String) -> Result<MatchProposed, Status> {
+    let needed = u32::try_from(MATCH_PLAYERS)
+        .context("the players of a match should fit a u32. This is a bug.")
+        .map_err(internal_status)?;
+    Ok(MatchProposed {
+        proposal_id: Some(ProposalId { value: offer }),
+        time_to_answer: None,
+        accepted: 0,
+        needed,
+    })
 }
 
 #[cfg(test)]

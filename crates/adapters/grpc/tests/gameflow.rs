@@ -5,8 +5,8 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, ensure};
 use identity::PlayerId;
 use proto::shuftle::gameflow::v1alpha1::{
-    Gameflow, Idle, InGame, Queued, WatchGameflowRequest, WatchGameflowResponse, gameflow::Phase,
-    gameflow_service_client::GameflowServiceClient, watch_gameflow_response::Kind,
+    Gameflow, Idle, InGame, MatchProposed, Queued, WatchGameflowRequest, WatchGameflowResponse,
+    gameflow::Phase, gameflow_service_client::GameflowServiceClient, watch_gameflow_response::Kind,
 };
 use proto::shuftle::matchmaking::v1alpha1::{
     EnqueueRequest, LeaveQueueRequest, matchmaking_service_client::MatchmakingServiceClient,
@@ -638,5 +638,115 @@ async fn a_server_shutting_down_keeps_the_place_in_the_queue() -> anyhow::Result
 
     let first = next_message(&mut watcher).await?;
     ensure!(first == queued(config), "got {first:?}, expected queued");
+    Ok(())
+}
+
+/// Only stops a test hanging on a message that never comes.
+const HANG_GUARD: Duration = Duration::from_mins(1);
+
+/// The next match offered to `watcher`, a player queued for `config`.
+async fn next_proposal(
+    watcher: &mut Streaming<WatchGameflowResponse>,
+    config: &table_wire::Config,
+) -> anyhow::Result<MatchProposed> {
+    // The offer may arrive before the watch has reported the player as queued.
+    let mut next = timeout(HANG_GUARD, watcher.message()).await??;
+    if next == queued(config.clone()) {
+        next = timeout(HANG_GUARD, watcher.message()).await??;
+    }
+    let Some(Kind::Gameflow(Gameflow {
+        phase: Some(Phase::MatchProposed(proposal)),
+    })) = next.and_then(|message| message.kind)
+    else {
+        anyhow::bail!("expected a proposed match");
+    };
+    Ok(proposal)
+}
+
+#[tokio::test]
+async fn four_queued_players_are_offered_a_match() -> anyhow::Result<()> {
+    // Two players per server, so that whichever server makes the offer, the other hears of it.
+    let servers = [spawn_server().await?, spawn_server().await?];
+    let config = rules(Config::default());
+    let players: [(SocketAddr, String); 4] = std::array::from_fn(|index| {
+        let [first, second] = servers;
+        let server = if index % 2 == 0 { first } else { second };
+        (server, Uuid::new_v4().to_string())
+    });
+    let mut watchers = Vec::new();
+    for (server, player) in &players {
+        watchers.push(open_watch(*server, player).await?);
+    }
+
+    for (server, player) in &players {
+        enqueue(*server, player, config.clone()).await??;
+    }
+
+    let mut proposals = Vec::new();
+    for watcher in &mut watchers {
+        let proposal = next_proposal(watcher, &config).await?;
+        ensure!(
+            proposal.accepted == 0 && proposal.needed == 4,
+            "got {proposal:?}, expected 0 accepted of 4"
+        );
+        proposals.push(proposal.proposal_id);
+    }
+    ensure!(
+        proposals
+            .iter()
+            .all(|id| id.is_some() && Some(id) == proposals.first()),
+        "got {proposals:?}, expected one proposal for all four"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reconnecting_player_sees_its_own_match() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 8] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut proposals = Vec::new();
+    for watcher in &mut watchers {
+        proposals.push(next_proposal(watcher, &config).await?.proposal_id);
+    }
+
+    // Both matches are offered by now: the first player's is the older one.
+    let first_player = players.first().context("eight players")?;
+    let mut watcher = watch(address, first_player).await?;
+    let again = next_proposal(&mut watcher, &config).await?.proposal_id;
+
+    ensure!(
+        proposals.first() == Some(&again) && proposals.last() != Some(&again),
+        "got {again:?} of {proposals:?}, expected the first of two matches"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_starting_up_offers_the_matches_already_waiting() -> anyhow::Result<()> {
+    // The players line up with no server running to hear of it.
+    let store = test_store().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut followers = Vec::new();
+    for player in &players {
+        let id: PlayerId = player.parse()?;
+        followers.push(store.player_follower(id, Duration::from_secs(10)).await?);
+        store.enqueue(id, &config).await?;
+    }
+
+    let address = spawn_server().await?;
+
+    for player in &players {
+        let mut watcher = watch(address, player).await?;
+        next_proposal(&mut watcher, &config).await?;
+    }
     Ok(())
 }
