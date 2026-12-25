@@ -22,7 +22,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-pub use queue::{AnswerError, EnqueueError, LineFollower, MATCH_PLAYERS, Offer};
+pub use queue::{AnswerError, EnqueueError, LeaveError, LineFollower, MATCH_PLAYERS, Offer};
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -577,12 +577,12 @@ fn player_key(player: impl Display) -> String {
 }
 
 /// The key naming the follower of `player`, present while the player is connected.
-fn watch_key(player: PlayerId) -> String {
+fn watch_key(player: impl Display) -> String {
     format!("player:{player}:watch")
 }
 
 /// The key holding the game and rules `player` is queued for.
-fn queue_key(player: PlayerId) -> String {
+fn queue_key(player: impl Display) -> String {
     format!("player:{player}:queue")
 }
 

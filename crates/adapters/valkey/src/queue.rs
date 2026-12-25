@@ -135,13 +135,14 @@ static ANSWER: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
-/// Has the player `ARGV[1]` decline the offer `ARGV[2]`, unless not one of its players or someone
-/// else has declined. Declining again changes nothing. The decliner leaves the queue and the line,
-/// and the others go back to their places. Given a watch in `ARGV[8]`, does nothing unless it is
-/// still the player's. `KEYS`: the offer's record, the line, line changes, the decliner's queue and
-/// watch, then each player's offer, then each one's changes. `ARGV`: player, offer, answer, entries
-/// a changes stream keeps, change field, mark, entries the line changes stream keeps, watch,
-/// players.
+/// Has the player `ARGV[1]` decline the offer `ARGV[2]`, unless not one of its players, someone
+/// else has declined or the player has accepted, which binds them. Declining again changes nothing.
+/// The decliner leaves the queue and the line, and the others go back to their places, except those
+/// no longer watching, who leave too. Given a watch in `ARGV[8]`, does nothing unless it is still
+/// the player's, and forgets it if they have accepted. `KEYS`: the offer's record, the line, line
+/// changes, the decliner's queue and watch, then each player's offer, then each one's changes, watch
+/// and queue. `ARGV`: player, offer, answer, entries a changes stream keeps, change field, mark,
+/// entries the line changes stream keeps, watch, the answer that binds a player, players.
 static DECLINE: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
@@ -160,18 +161,28 @@ static DECLINE: LazyLock<Script> = LazyLock::new(|| {
                 return 'closed'
             end
         end
+        if mine == ARGV[9] then
+            if ARGV[8] ~= '' then
+                redis.call('DEL', KEYS[5])
+            end
+            return 'accepted'
+        end
         redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
         redis.call('DEL', KEYS[4])
         redis.call('ZREM', KEYS[2], ARGV[1])
-        local players = #ARGV - 8
+        local players = #ARGV - 9
         for i = 1, players do
-            local player = ARGV[8 + i]
+            local player = ARGV[9 + i]
             if redis.call('GET', KEYS[5 + i]) == ARGV[2] then
                 redis.call('DEL', KEYS[5 + i])
                 local score = redis.call('ZSCORE', KEYS[2], player)
                 if score and tonumber(score) >= tonumber(ARGV[6]) then
                     redis.call('ZINCRBY', KEYS[2], -ARGV[6], player)
                 end
+            end
+            if player ~= ARGV[1] and redis.call('EXISTS', KEYS[5 + 2 * players + i]) == 0 then
+                redis.call('DEL', KEYS[5 + 3 * players + i])
+                redis.call('ZREM', KEYS[2], player)
             end
             local changes = KEYS[5 + players + i]
             redis.call('XADD', changes, 'NOMKSTREAM', 'MAXLEN', ARGV[4], '*', ARGV[5], 'offer')
@@ -263,8 +274,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns the error that kept Valkey from answering.
-    pub async fn leave_queue(&self, player: PlayerId) -> anyhow::Result<()> {
+    /// Returns [`LeaveError::Accepted`] when the player has accepted a match, and
+    /// [`LeaveError::Internal`] when Valkey fails.
+    pub async fn leave_queue(&self, player: PlayerId) -> Result<(), LeaveError> {
         let mut connection = self.connection.clone();
         // Another turn follows an offer that closed on its own, which no longer points at the player.
         loop {
@@ -276,14 +288,16 @@ impl Store {
                 .arg(CHANGE_FIELD)
                 .invoke_async(&mut connection)
                 .await
-                .with_context(|| format!("taking player {player} out of the queue"))?;
+                .with_context(|| format!("taking player {player} out of the queue"))
+                .map_err(LeaveError::Internal)?;
             let Some(offer) = offer else {
                 return Ok(());
             };
             match self.decline_offer(player, &offer).await {
                 Ok(()) => return Ok(()),
                 Err(AnswerError::Closed) => {}
-                Err(AnswerError::Internal(error)) => return Err(error),
+                Err(AnswerError::Accepted) => return Err(LeaveError::Accepted),
+                Err(AnswerError::Internal(error)) => return Err(LeaveError::Internal(error)),
             }
         }
     }
@@ -401,8 +415,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`AnswerError::Closed`] when the player has no open offer with that id, and
-    /// [`AnswerError::Internal`] when Valkey fails.
+    /// Returns [`AnswerError::Closed`] when the player has no open offer with that id,
+    /// [`AnswerError::Accepted`] when the player has accepted it, and [`AnswerError::Internal`]
+    /// when Valkey fails.
     pub async fn decline_offer(&self, player: PlayerId, offer: &str) -> Result<(), AnswerError> {
         decline(&mut self.connection.clone(), player, offer, None).await
     }
@@ -513,6 +528,7 @@ fn answer_outcome(offer: &str, outcome: &str) -> Result<(), AnswerError> {
     match outcome {
         "answered" => Ok(()),
         "closed" => Err(AnswerError::Closed),
+        "accepted" => Err(AnswerError::Accepted),
         _ => Err(AnswerError::Internal(anyhow!(
             "answering the offer {offer} should not give {outcome:?}. This is a bug."
         ))),
@@ -550,12 +566,19 @@ async fn decline(
         .arg(CHANGE_FIELD)
         .arg(OFFERED_MARK)
         .arg(LINE_ENTRIES)
-        .arg(watch.unwrap_or_default());
+        .arg(watch.unwrap_or_default())
+        .arg(ACCEPTED);
     for player in &players {
         decline.key(offer_key(player)).arg(player);
     }
     for player in &players {
         decline.key(changes_key(player));
+    }
+    for player in &players {
+        decline.key(watch_key(player));
+    }
+    for player in &players {
+        decline.key(queue_key(player));
     }
     let outcome: String = decline
         .invoke_async(connection)
@@ -586,6 +609,8 @@ pub(super) async fn end_watch(
         };
         match decline(connection, player, &offer, Some(watch)).await {
             Ok(()) | Err(AnswerError::Closed) => {}
+            // The player stays in the match, and their queue entry expires with their presence.
+            Err(AnswerError::Accepted) => return Ok(()),
             Err(AnswerError::Internal(error)) => return Err(error),
         }
     }
@@ -613,6 +638,21 @@ pub enum AnswerError {
     /// The player has no open offer with that id.
     #[error("no such open offer")]
     Closed,
+    /// The player has accepted the offer, which binds them.
+    #[error("the player has accepted the offer")]
+    Accepted,
+    /// Valkey failed.
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
+}
+
+/// Why a player could not leave the queue: one variant per thing the caller must do. Each carries
+/// the chain of causes.
+#[derive(Debug, Error)]
+pub enum LeaveError {
+    /// The player has accepted a match, which binds them.
+    #[error("the player has accepted a match")]
+    Accepted,
     /// Valkey failed.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),

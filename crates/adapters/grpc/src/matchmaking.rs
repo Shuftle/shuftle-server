@@ -14,7 +14,7 @@ use shuftlib::tressette;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
-use valkey::{AnswerError, EnqueueError, Store};
+use valkey::{AnswerError, EnqueueError, LeaveError, Store};
 
 use crate::{FOLLOW_BLOCK, caller, internal_status, unfinished_game};
 
@@ -97,7 +97,12 @@ impl MatchmakingService for Matchmaking {
         self.store
             .leave_queue(player)
             .await
-            .map_err(internal_status)?;
+            .map_err(|error| match error {
+                LeaveError::Accepted => Status::failed_precondition(
+                    "you accepted a match, so you can no longer leave the queue",
+                ),
+                LeaveError::Internal(error) => internal_status(error),
+            })?;
         Ok(Response::new(LeaveQueueResponse {}))
     }
 
@@ -139,6 +144,9 @@ fn proposal_id(proposal_id: Option<ProposalId>) -> Result<String, Status> {
 fn answer_status(error: AnswerError) -> Status {
     match error {
         AnswerError::Closed => Status::failed_precondition("this proposal is not open to you"),
+        AnswerError::Accepted => {
+            Status::failed_precondition("you accepted this proposal, so you cannot decline it")
+        }
         AnswerError::Internal(error) => internal_status(error),
     }
 }
