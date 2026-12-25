@@ -9,7 +9,8 @@ use proto::shuftle::gameflow::v1alpha1::{
     gameflow::Phase, gameflow_service_client::GameflowServiceClient, watch_gameflow_response::Kind,
 };
 use proto::shuftle::matchmaking::v1alpha1::{
-    EnqueueRequest, LeaveQueueRequest, matchmaking_service_client::MatchmakingServiceClient,
+    AcceptMatchRequest, DeclineMatchRequest, EnqueueRequest, LeaveQueueRequest, ProposalId,
+    matchmaking_service_client::MatchmakingServiceClient,
 };
 use proto::shuftle::{
     table::v1alpha1::{
@@ -744,9 +745,286 @@ async fn a_server_starting_up_offers_the_matches_already_waiting() -> anyhow::Re
 
     let address = spawn_server().await?;
 
+    // Closing a watch would decline the match for the others.
+    let mut watchers = Vec::new();
     for player in &players {
         let mut watcher = watch(address, player).await?;
         next_proposal(&mut watcher, &config).await?;
+        watchers.push(watcher);
     }
+    Ok(())
+}
+
+/// Accepts the match `proposal_id` as `player` on the server at `address`.
+async fn accept(
+    address: SocketAddr,
+    player: &str,
+    proposal_id: Option<ProposalId>,
+) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
+    let mut client = MatchmakingServiceClient::connect(format!("http://{address}")).await?;
+    let mut request = Request::new(AcceptMatchRequest { proposal_id });
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}"))?,
+    );
+    Ok(client.accept_match(request).await.map(|_| ()))
+}
+
+#[tokio::test]
+async fn every_player_sees_how_many_have_accepted() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut proposal_id = None;
+    for watcher in &mut watchers {
+        proposal_id = next_proposal(watcher, &config).await?.proposal_id;
+    }
+
+    // The fourth player does not answer, so the proposal stays open.
+    let [first, second, third, fourth] = &players;
+    for (player, accepted) in [(first, 1), (second, 2), (third, 3)] {
+        accept(address, player, proposal_id.clone()).await??;
+
+        for watcher in &mut watchers {
+            let seen = next_proposal(watcher, &config).await?;
+            ensure!(
+                seen.proposal_id == proposal_id && seen.accepted == accepted,
+                "got {seen:?}, expected {accepted} accepted of {proposal_id:?}"
+            );
+        }
+    }
+
+    accept(address, first, proposal_id.clone()).await??;
+
+    let mut watcher = watch(address, fourth).await?;
+    let seen = next_proposal(&mut watcher, &config).await?;
+    ensure!(
+        seen.accepted == 3,
+        "got {seen:?}, expected accepting again to change nothing"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acceptance_counts_only_in_its_own_match() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 8] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut proposals = Vec::new();
+    for watcher in &mut watchers {
+        proposals.push(next_proposal(watcher, &config).await?.proposal_id);
+    }
+
+    let first_player = players.first().context("eight players")?;
+    let first_proposal = proposals.first().context("eight proposals")?;
+    accept(address, first_player, first_proposal.clone()).await??;
+
+    let last_player = players.last().context("eight players")?;
+    let mut watcher = watch(address, last_player).await?;
+    let seen = next_proposal(&mut watcher, &config).await?;
+    ensure!(
+        seen.accepted == 0,
+        "got {seen:?}, expected no acceptance in the other match"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepting_a_match_not_offered_to_the_player_is_refused() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut proposal_id = None;
+    for watcher in &mut watchers {
+        proposal_id = next_proposal(watcher, &config).await?.proposal_id;
+    }
+
+    let outsider = Uuid::new_v4().to_string();
+    let others = accept(address, &outsider, proposal_id).await?;
+    let unknown = Some(ProposalId {
+        value: Uuid::new_v4().to_string(),
+    });
+    let first_player = players.first().context("four players")?;
+    let none = accept(address, first_player, unknown).await?;
+
+    ensure_code(&others, Code::FailedPrecondition)?;
+    ensure_code(&none, Code::FailedPrecondition)
+}
+
+/// Declines the match `proposal_id` as `player` on the server at `address`.
+async fn decline(
+    address: SocketAddr,
+    player: &str,
+    proposal_id: Option<ProposalId>,
+) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
+    let mut client = MatchmakingServiceClient::connect(format!("http://{address}")).await?;
+    let mut request = Request::new(DeclineMatchRequest { proposal_id });
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}"))?,
+    );
+    Ok(client.decline_match(request).await.map(|_| ()))
+}
+
+#[tokio::test]
+async fn declining_leaves_the_queue_and_the_others_keep_their_place() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 6] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let [first, second, third, fourth, fifth, sixth] = &players;
+    let mut watchers = Vec::new();
+    for player in [first, second, third, fourth] {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in [first, second, third, fourth] {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut declined = None;
+    for watcher in &mut watchers {
+        declined = next_proposal(watcher, &config).await?.proposal_id;
+    }
+    // Two more join while the match is proposed.
+    for player in [fifth, sixth] {
+        watchers.push(open_watch(address, player).await?);
+        enqueue(address, player, config.clone()).await??;
+    }
+
+    decline(address, first, declined.clone()).await??;
+
+    let mut decliner = watch(address, first).await?;
+    let seen = next_message(&mut decliner).await?;
+    ensure!(seen == idle(), "got {seen:?}, expected the decliner idle");
+    // The three others are matched again, with whoever joined next.
+    let mut proposals = Vec::new();
+    for watcher in watchers.iter_mut().skip(1).take(4) {
+        proposals.push(next_proposal(watcher, &config).await?.proposal_id);
+    }
+    ensure!(
+        proposals
+            .iter()
+            .all(|id| *id != declined && Some(id) == proposals.first()),
+        "got {proposals:?}, expected one new match instead of {declined:?}"
+    );
+    let mut last = watch(address, sixth).await?;
+    let seen = next_message(&mut last).await?;
+    ensure!(
+        seen == queued(config),
+        "got {seen:?}, expected the last to join still queued"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_declined_match_takes_no_more_answers_but_the_same_decline() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    let mut proposal = None;
+    for watcher in &mut watchers {
+        proposal = next_proposal(watcher, &config).await?.proposal_id;
+    }
+    let [first, second, ..] = &players;
+    decline(address, first, proposal.clone()).await??;
+
+    let again = decline(address, first, proposal.clone()).await?;
+    let after_declining = accept(address, first, proposal.clone()).await?;
+    let another_accepting = accept(address, second, proposal.clone()).await?;
+    let another_declining = decline(address, second, proposal).await?;
+
+    ensure!(again.is_ok(), "declining again gave {again:?}");
+    ensure_code(&after_declining, Code::FailedPrecondition)?;
+    ensure_code(&another_accepting, Code::FailedPrecondition)?;
+    ensure_code(&another_declining, Code::FailedPrecondition)
+}
+
+#[tokio::test]
+async fn leaving_the_queue_declines_the_proposed_match() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    for watcher in &mut watchers {
+        next_proposal(watcher, &config).await?;
+    }
+    let [first, second, ..] = &players;
+
+    leave_queue(address, first).await??;
+
+    let mut watcher = watch(address, second).await?;
+    let seen = next_message(&mut watcher).await?;
+    ensure!(
+        seen == queued(config),
+        "got {seen:?}, expected the others back in the queue"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_the_watch_declines_the_proposed_match() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+    for watcher in &mut watchers {
+        next_proposal(watcher, &config).await?;
+    }
+    let [first, second, ..] = &players;
+    let name = format!("follow:{first}");
+
+    drop(watchers.remove(0));
+    let deadline = Instant::now() + CLOSE_WAIT;
+    while connections_named(&name).await? > 0 && Instant::now() < deadline {
+        sleep(POLL_INTERVAL).await;
+    }
+
+    // The match is declined before the connection closes, so the next watch sees it.
+    let mut watcher = watch(address, second).await?;
+    let seen = next_message(&mut watcher).await?;
+    ensure!(
+        seen == queued(config),
+        "got {seen:?}, expected the others back in the queue"
+    );
     Ok(())
 }
