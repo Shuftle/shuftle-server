@@ -22,7 +22,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-pub use queue::{EnqueueError, LineFollower, MATCH_PLAYERS, Offer};
+pub use queue::{AnswerError, EnqueueError, LineFollower, MATCH_PLAYERS, Offer};
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -49,6 +49,12 @@ const PRESENCE_READS: u64 = 3;
 
 /// The field of an entry in a player's changes stream. Only the entry's arrival matters.
 const CHANGE_FIELD: &str = "change";
+
+/// The answer of a player who accepted an offer, in the offer's record.
+const ACCEPTED: &str = "accepted";
+
+/// The answer of a player who declined an offer, in the offer's record.
+const DECLINED: &str = "declined";
 
 /// The stream entry id below every real one, to read a stream from its start.
 const NO_ENTRY: &str = "0-0";
@@ -442,6 +448,10 @@ impl PlayerFollower {
         if watch.is_some_and(|watch| watch != self.watch) {
             return Ok(Standing::Replaced);
         }
+        let offer = match offer {
+            Some(id) => Some(self.offer_standing(id).await?),
+            None => None,
+        };
         let queued = queued
             .map(|config| {
                 wire::Config::decode(config.as_slice()).context(
@@ -450,6 +460,17 @@ impl PlayerFollower {
             })
             .transpose()?;
         Ok(Standing::Current { queued, offer })
+    }
+
+    /// The offer `id` and how many of its players have accepted it.
+    async fn offer_standing(&mut self, id: String) -> anyhow::Result<OfferStanding> {
+        let answers: Vec<String> = self
+            .connection
+            .hvals(offer_record_key(&id))
+            .await
+            .with_context(|| format!("reading the answers to the offer {id}"))?;
+        let accepted = answers.iter().filter(|&answer| answer == ACCEPTED).count();
+        Ok(OfferStanding { id, accepted })
     }
 
     /// Ends the following: unless a newer follower has taken over, the player counts as gone and
@@ -491,8 +512,16 @@ pub enum Standing {
         /// The game and rules the player is queued for, if queued.
         queued: Option<wire::Config>,
         /// The last match offered to the player, which stands only while the player is queued.
-        offer: Option<String>,
+        offer: Option<OfferStanding>,
     },
+}
+
+/// A match offered to a player, as it stands.
+pub struct OfferStanding {
+    /// The offer's id.
+    pub id: String,
+    /// How many of its players have accepted it.
+    pub accepted: usize,
 }
 
 /// The latest entry of the gameflow of `player`, if any.
@@ -558,12 +587,22 @@ fn queue_key(player: PlayerId) -> String {
 }
 
 /// The key holding the id of the match offered to `player`.
-fn offer_key(player: PlayerId) -> String {
+fn offer_key(player: impl Display) -> String {
     format!("player:{player}:offer")
 }
 
+/// The key of the record of the offer `id`: each of its players and their answer.
+fn offer_record_key(id: &str) -> String {
+    format!("offer:{id}")
+}
+
+/// The key holding the game and rules the players of the offer `id` queued for.
+fn offer_rules_key(id: &str) -> String {
+    format!("offer:{id}:rules")
+}
+
 /// The key of the stream announcing that the follower or the queue of `player` changed.
-fn changes_key(player: PlayerId) -> String {
+fn changes_key(player: impl Display) -> String {
     format!("player:{player}:changes")
 }
 

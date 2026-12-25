@@ -22,7 +22,7 @@ use tokio::{
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, codegen::BoxStream};
-use valkey::{AnyTable, MATCH_PLAYERS, PlayerFollower, Standing, Store};
+use valkey::{AnyTable, MATCH_PLAYERS, OfferStanding, PlayerFollower, Standing, Store};
 
 use crate::{
     FOLLOW_BLOCK, SUBSCRIBER_BUFFER, caller, internal_status, shutting_down_status, step_no,
@@ -214,14 +214,17 @@ async fn phase(
 }
 
 /// The phase of a player offered the match `offer`.
-fn match_proposed(offer: String) -> Result<MatchProposed, Status> {
+fn match_proposed(offer: OfferStanding) -> Result<MatchProposed, Status> {
+    let accepted = u32::try_from(offer.accepted)
+        .context("the players who accepted should fit a u32. This is a bug.")
+        .map_err(internal_status)?;
     let needed = u32::try_from(MATCH_PLAYERS)
         .context("the players of a match should fit a u32. This is a bug.")
         .map_err(internal_status)?;
     Ok(MatchProposed {
-        proposal_id: Some(ProposalId { value: offer }),
+        proposal_id: Some(ProposalId { value: offer.id }),
         time_to_answer: None,
-        accepted: 0,
+        accepted,
         needed,
     })
 }

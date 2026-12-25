@@ -5,7 +5,7 @@ use std::time::Duration;
 use proto::shuftle::{
     matchmaking::v1alpha1::{
         AcceptMatchRequest, AcceptMatchResponse, DeclineMatchRequest, DeclineMatchResponse,
-        EnqueueRequest, EnqueueResponse, LeaveQueueRequest, LeaveQueueResponse,
+        EnqueueRequest, EnqueueResponse, LeaveQueueRequest, LeaveQueueResponse, ProposalId,
         matchmaking_service_server::MatchmakingService,
     },
     table::v1alpha1::{self as table_wire, config::Game},
@@ -14,7 +14,7 @@ use shuftlib::tressette;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
-use valkey::{EnqueueError, Store};
+use valkey::{AnswerError, EnqueueError, Store};
 
 use crate::{FOLLOW_BLOCK, caller, internal_status, unfinished_game};
 
@@ -103,16 +103,43 @@ impl MatchmakingService for Matchmaking {
 
     async fn accept_match(
         &self,
-        _request: Request<AcceptMatchRequest>,
+        request: Request<AcceptMatchRequest>,
     ) -> Result<Response<AcceptMatchResponse>, Status> {
-        Err(Status::unimplemented("AcceptMatch is not implemented yet"))
+        let player = caller(&request)?;
+        let offer = proposal_id(request.into_inner().proposal_id)?;
+        self.store
+            .accept_offer(player, &offer)
+            .await
+            .map_err(answer_status)?;
+        Ok(Response::new(AcceptMatchResponse {}))
     }
 
     async fn decline_match(
         &self,
-        _request: Request<DeclineMatchRequest>,
+        request: Request<DeclineMatchRequest>,
     ) -> Result<Response<DeclineMatchResponse>, Status> {
-        Err(Status::unimplemented("DeclineMatch is not implemented yet"))
+        let player = caller(&request)?;
+        let offer = proposal_id(request.into_inner().proposal_id)?;
+        self.store
+            .decline_offer(player, &offer)
+            .await
+            .map_err(answer_status)?;
+        Ok(Response::new(DeclineMatchResponse {}))
+    }
+}
+
+/// The id of the proposal a request answers.
+fn proposal_id(proposal_id: Option<ProposalId>) -> Result<String, Status> {
+    proposal_id
+        .map(|id| id.value)
+        .ok_or_else(|| Status::invalid_argument("the request has no proposal id"))
+}
+
+/// The status telling a player why their answer to a proposal was not taken.
+fn answer_status(error: AnswerError) -> Status {
+    match error {
+        AnswerError::Closed => Status::failed_precondition("this proposal is not open to you"),
+        AnswerError::Internal(error) => internal_status(error),
     }
 }
 

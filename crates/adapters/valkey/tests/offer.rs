@@ -13,7 +13,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use uuid::Uuid;
-use valkey::{EnqueueError, PlayerFollower, Store};
+use valkey::{EnqueueError, PlayerFollower, Standing, Store};
 
 /// How many players a match takes.
 const MATCH_PLAYERS: usize = 4;
@@ -241,5 +241,47 @@ async fn a_line_follower_waits_until_a_player_joins() -> anyhow::Result<()> {
     let _player = join(&store, &wire::Config::default()).await?;
 
     timeout(HANG_GUARD, waiting).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_decline_frees_the_others_in_their_own_line() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let [config, other] = two_rules();
+    let mut players = Vec::new();
+    let mut followers = Vec::new();
+    for rules in [&config, &other] {
+        for _ in 0..MATCH_PLAYERS {
+            let (player, follower) = join(&store, rules).await?;
+            players.push(player);
+            followers.push(follower);
+        }
+        store
+            .offer_match(rules)
+            .await?
+            .context("no match was offered")?;
+    }
+    let (newcomer, _follower) = join(&store, &config).await?;
+    let decliner = *players.first().context("a first player")?;
+    let follower = followers.first_mut().context("a first follower")?;
+    let Standing::Current {
+        offer: Some(offer), ..
+    } = follower.standing().await?
+    else {
+        bail!("the first player should have been offered a match");
+    };
+
+    store.decline_offer(decliner, &offer.id).await?;
+
+    let offered = store.offer_match(&config).await?.map(|offer| offer.players);
+    let mut expected: Vec<PlayerId> = players
+        .get(1..MATCH_PLAYERS)
+        .context("the three others")?
+        .to_vec();
+    expected.push(newcomer);
+    ensure!(
+        offered.as_ref() == Some(&expected),
+        "got {offered:?}, expected {expected:?}"
+    );
     Ok(())
 }
