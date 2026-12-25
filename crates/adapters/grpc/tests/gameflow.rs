@@ -5,8 +5,11 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, ensure};
 use identity::PlayerId;
 use proto::shuftle::gameflow::v1alpha1::{
-    Gameflow, Idle, InGame, WatchGameflowRequest, WatchGameflowResponse, gameflow::Phase,
+    Gameflow, Idle, InGame, Queued, WatchGameflowRequest, WatchGameflowResponse, gameflow::Phase,
     gameflow_service_client::GameflowServiceClient, watch_gameflow_response::Kind,
+};
+use proto::shuftle::matchmaking::v1alpha1::{
+    EnqueueRequest, LeaveQueueRequest, matchmaking_service_client::MatchmakingServiceClient,
 };
 use proto::shuftle::{
     table::v1alpha1::{
@@ -19,7 +22,10 @@ use shuftlib::{
     engine::Observation,
     rand::{SeedableRng, rngs::StdRng},
     testing::{config_strategy, seat_strategy},
-    tressette::{Config, Seat, Tressette},
+    tressette::{
+        Config, Seat, Tressette,
+        signal::{Signal, Signals},
+    },
 };
 use tables::{Move, NewTable, StepNo, Table};
 use test_utils::{
@@ -30,7 +36,7 @@ use tokio::{
     sync::oneshot,
     time::{Instant, sleep, timeout},
 };
-use tonic::{Code, Request, Streaming, metadata::MetadataValue};
+use tonic::{Code, Request, Status, Streaming, metadata::MetadataValue};
 use uuid::Uuid;
 use valkey::AnyTable;
 
@@ -373,5 +379,264 @@ async fn a_watch_ends_as_unavailable_when_the_server_shuts_down() -> anyhow::Res
             .is_err_and(|status| status.code() == Code::Unavailable),
         "got {next:?}, expected UNAVAILABLE"
     );
+    Ok(())
+}
+
+/// The rules queued for.
+fn rules(config: Config) -> table_wire::Config {
+    table_wire::Config {
+        game: Some(config::Game::Tressette(config.into())),
+        time_control: None,
+    }
+}
+
+/// Queues `player` for `config` on the server at `address`.
+async fn enqueue(
+    address: SocketAddr,
+    player: &str,
+    config: table_wire::Config,
+) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
+    let mut client = MatchmakingServiceClient::connect(format!("http://{address}")).await?;
+    let mut request = Request::new(EnqueueRequest {
+        config: Some(config),
+    });
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}"))?,
+    );
+    Ok(client.enqueue(request).await.map(|_| ()))
+}
+
+/// The next message of `watcher`.
+async fn next_message(
+    watcher: &mut Streaming<WatchGameflowResponse>,
+) -> anyhow::Result<Option<WatchGameflowResponse>> {
+    Ok(timeout(MESSAGE_WAIT, watcher.message())
+        .await
+        .context("no message")??)
+}
+
+#[tokio::test]
+async fn a_player_who_joins_a_queue_is_queued() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let config = rules(Config::default());
+    let mut watcher = watch(address, &player).await?;
+    next_message(&mut watcher).await?;
+
+    enqueue(address, &player, config.clone()).await??;
+
+    let next = next_message(&mut watcher).await?;
+    let expected = gameflow(Phase::Queued(Queued {
+        config: Some(config),
+    }));
+    ensure!(
+        next.as_ref() == Some(&expected),
+        "got {next:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+/// Takes `player` out of the queue on the server at `address`.
+async fn leave_queue(address: SocketAddr, player: &str) -> anyhow::Result<Result<(), Status>> {
+    let token = TestKey::published()?.sign(&Claims::valid(player)?)?;
+    let mut client = MatchmakingServiceClient::connect(format!("http://{address}")).await?;
+    let mut request = Request::new(LeaveQueueRequest {});
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}"))?,
+    );
+    Ok(client.leave_queue(request).await.map(|_| ()))
+}
+
+/// Rules other than the default ones.
+fn other_rules() -> Config {
+    Config {
+        signals: Signals::only([Signal::Busso]),
+        ..Config::default()
+    }
+}
+
+/// A watch of `player`, past its first message.
+async fn open_watch(
+    address: SocketAddr,
+    player: &str,
+) -> anyhow::Result<Streaming<WatchGameflowResponse>> {
+    let mut watcher = watch(address, player).await?;
+    next_message(&mut watcher).await?;
+    Ok(watcher)
+}
+
+/// The phase of a player queued for `config`.
+fn queued(config: table_wire::Config) -> Option<WatchGameflowResponse> {
+    Some(gameflow(Phase::Queued(Queued {
+        config: Some(config),
+    })))
+}
+
+/// The phase of a player neither queued nor at a table.
+fn idle() -> Option<WatchGameflowResponse> {
+    Some(gameflow(Phase::Idle(Idle {
+        queue_lockout: None,
+    })))
+}
+
+/// Fails unless `result` is a refusal with `code`.
+fn ensure_code(result: &Result<(), Status>, code: Code) -> anyhow::Result<()> {
+    ensure!(
+        result.as_ref().is_err_and(|status| status.code() == code),
+        "got {result:?}, expected {code:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn joining_without_a_watch_is_refused() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+
+    let result = enqueue(address, &player, rules(Config::default())).await?;
+
+    ensure_code(&result, Code::FailedPrecondition)
+}
+
+#[tokio::test]
+async fn joining_from_a_game_is_refused() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    table_seating(player.parse()?, Seat::North, Config::default()).await?;
+    let _watcher = open_watch(address, &player).await?;
+
+    let result = enqueue(address, &player, rules(Config::default())).await?;
+
+    ensure_code(&result, Code::FailedPrecondition)
+}
+
+#[tokio::test]
+async fn joining_a_second_queue_is_refused() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let _watcher = open_watch(address, &player).await?;
+    enqueue(address, &player, rules(Config::default())).await??;
+
+    let again = enqueue(address, &player, rules(Config::default())).await?;
+    let other = enqueue(address, &player, rules(other_rules())).await?;
+
+    ensure!(again.is_ok(), "joining the same queue again gave {again:?}");
+    ensure_code(&other, Code::FailedPrecondition)
+}
+
+#[tokio::test]
+async fn joining_without_usable_rules_is_refused() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let _watcher = open_watch(address, &player).await?;
+    let no_game = table_wire::Config {
+        game: None,
+        time_control: None,
+    };
+    let timed = table_wire::Config {
+        time_control: Some(table_wire::TimeControl::default()),
+        ..rules(Config::default())
+    };
+
+    for config in [no_game, timed] {
+        let result = enqueue(address, &player, config).await?;
+        ensure_code(&result, Code::InvalidArgument)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_player_who_leaves_the_queue_is_idle() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let mut watcher = open_watch(address, &player).await?;
+    enqueue(address, &player, rules(Config::default())).await??;
+    next_message(&mut watcher).await?;
+
+    leave_queue(address, &player).await??;
+
+    let next = next_message(&mut watcher).await?;
+    ensure!(next == idle(), "got {next:?}, expected idle");
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_the_watch_leaves_the_queue() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let name = format!("follow:{player}");
+    let mut watcher = open_watch(address, &player).await?;
+    enqueue(address, &player, rules(Config::default())).await??;
+    next_message(&mut watcher).await?;
+
+    drop(watcher);
+    let deadline = Instant::now() + CLOSE_WAIT;
+    while connections_named(&name).await? > 0 && Instant::now() < deadline {
+        sleep(POLL_INTERVAL).await;
+    }
+    // The queue is left before the connection closes, so the next watch sees it.
+    let mut watcher = watch(address, &player).await?;
+
+    let first = next_message(&mut watcher).await?;
+    ensure!(first == idle(), "got {first:?}, expected idle");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newer_watch_ends_the_older_and_keeps_the_place() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let config = rules(Config::default());
+    let mut older = open_watch(address, &player).await?;
+    enqueue(address, &player, config.clone()).await??;
+    next_message(&mut older).await?;
+
+    let mut newer = watch(address, &player).await?;
+
+    let first = next_message(&mut newer).await?;
+    ensure!(first == queued(config), "got {first:?}, expected queued");
+    let ended = timeout(MESSAGE_WAIT, older.message())
+        .await
+        .context("the older watch stayed open")?;
+    ensure!(
+        ended
+            .as_ref()
+            .is_err_and(|status| status.code() == Code::Aborted),
+        "got {ended:?}, expected ABORTED"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_shutting_down_keeps_the_place_in_the_queue() -> anyhow::Result<()> {
+    let (shut_down, shutdown) = oneshot::channel::<()>();
+    let stopping = spawn_server_until(async {
+        // A dropped sender shuts the server down too.
+        shutdown.await.ok();
+    })
+    .await?;
+    let running = spawn_server().await?;
+    let player = Uuid::new_v4().to_string();
+    let name = format!("follow:{player}");
+    let config = rules(Config::default());
+    let mut watcher = open_watch(stopping, &player).await?;
+    enqueue(stopping, &player, config.clone()).await??;
+    next_message(&mut watcher).await?;
+
+    shut_down
+        .send(())
+        .ok()
+        .context("the server stopped on its own")?;
+    let deadline = Instant::now() + CLOSE_WAIT;
+    while connections_named(&name).await? > 0 && Instant::now() < deadline {
+        sleep(POLL_INTERVAL).await;
+    }
+    let mut watcher = watch(running, &player).await?;
+
+    let first = next_message(&mut watcher).await?;
+    ensure!(first == queued(config), "got {first:?}, expected queued");
     Ok(())
 }

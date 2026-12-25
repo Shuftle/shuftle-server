@@ -195,6 +195,31 @@ pub async fn connections_named(name: &str) -> anyhow::Result<usize> {
         .count())
 }
 
+/// Whether a connection to the test Valkey bearing `name` is blocked, waiting for something to
+/// read.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from listing its connections; run
+/// `scripts/db.sh start` first.
+pub async fn is_waiting(name: &str) -> anyhow::Result<bool> {
+    let mut connection = test_valkey().await?;
+    let clients: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(&mut connection)
+        .await
+        .context("listing the test Valkey's connections")?;
+    let field = format!("name={name}");
+    Ok(clients.lines().any(|client| {
+        let mut parts = client.split(' ');
+        parts.clone().any(|part| part == field)
+            && parts.any(|part| {
+                part.strip_prefix("flags=")
+                    .is_some_and(|flags| flags.contains('b'))
+            })
+    }))
+}
+
 /// The keys the server stores a table under, after `table:<id>:`.
 const TABLE_KEYS: [&str; 3] = ["config", "seats", "steps"];
 
@@ -244,6 +269,56 @@ pub async fn set_player_record_ttl(player: PlayerId, seconds: i64) -> anyhow::Re
         .expire(&key, seconds)
         .await
         .with_context(|| format!("setting {key} to expire"))?;
+    Ok(())
+}
+
+/// The seconds the connected presence of `player` has left: its watch and its place in the queue,
+/// as Valkey's `TTL` reports them.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn presence_ttls(player: PlayerId) -> anyhow::Result<[i64; 2]> {
+    let mut connection = test_valkey().await?;
+    let (watch, queue): (i64, i64) = redis::pipe()
+        .ttl(format!("player:{player}:watch"))
+        .ttl(format!("player:{player}:queue"))
+        .query_async(&mut connection)
+        .await
+        .with_context(|| format!("reading the time the presence of {player} has left"))?;
+    Ok([watch, queue])
+}
+
+/// The seconds the changes record of `player` has left, as Valkey's `TTL` reports them: `-2` for a
+/// missing one.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn changes_ttl(player: PlayerId) -> anyhow::Result<i64> {
+    let mut connection = test_valkey().await?;
+    let key = format!("player:{player}:changes");
+    connection
+        .ttl(&key)
+        .await
+        .with_context(|| format!("reading the time {key} has left"))
+}
+
+/// Sets the watch and the place in the queue of `player` to expire after `seconds`.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn set_presence_ttl(player: PlayerId, seconds: i64) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    let () = redis::pipe()
+        .expire(format!("player:{player}:watch"), seconds)
+        .ignore()
+        .expire(format!("player:{player}:queue"), seconds)
+        .ignore()
+        .query_async(&mut connection)
+        .await
+        .with_context(|| format!("setting the presence of {player} to expire"))?;
     Ok(())
 }
 

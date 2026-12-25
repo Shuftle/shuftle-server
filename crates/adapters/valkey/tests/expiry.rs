@@ -1,15 +1,20 @@
 //! Stored tables leave Valkey once nothing has happened at them for a while.
 
+use std::time::Duration;
+
 use anyhow::{Context, ensure};
+use identity::PlayerId;
+use proto::shuftle::table::v1alpha1 as wire;
 use shuftlib::{
     engine::{Observation, Session},
     tressette::{Config, Tressette},
 };
 use tables::StepNo;
 use test_utils::{
-    dealt_table, player_record_ttl, set_player_record_ttl, set_table_ttl, table_at, table_key_ttls,
-    test_store, unshuffled_deal,
+    changes_ttl, dealt_table, player_record_ttl, presence_ttls, set_player_record_ttl,
+    set_presence_ttl, set_table_ttl, table_at, table_key_ttls, test_store, unshuffled_deal,
 };
+use uuid::Uuid;
 use valkey::AnyTable;
 
 #[tokio::test]
@@ -111,5 +116,38 @@ async fn storing_steps_pushes_the_expiry_of_the_player_records_back() -> anyhow:
             "got {ttl} for {seat:?}, expected it to expire later than {shortened} s"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn following_a_player_keeps_them_connected() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let player: PlayerId = Uuid::new_v4().to_string().parse()?;
+    let mut follower = store
+        .player_follower(player, Duration::from_secs(10))
+        .await?;
+    store.enqueue(player, &wire::Config::default()).await?;
+    set_presence_ttl(player, 5).await?;
+
+    // The place in the queue was taken after the follower started, so this returns at once.
+    follower.wait_for_change(None).await?;
+
+    let ttls = presence_ttls(player).await?;
+    ensure!(
+        ttls.iter().all(|&ttl| ttl > 5),
+        "got {ttls:?}, expected the watch and the queue to last longer again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn leaving_the_queue_while_away_stores_nothing() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let player: PlayerId = Uuid::new_v4().to_string().parse()?;
+
+    store.leave_queue(player).await?;
+
+    let ttl = changes_ttl(player).await?;
+    ensure!(ttl == -2, "got {ttl}, expected no record of the player");
     Ok(())
 }
