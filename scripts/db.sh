@@ -5,6 +5,8 @@ set -eu
 VALKEY_IMAGE=docker.io/valkey/valkey:9.0.8-alpine
 # The port config/test.toml and config/local.toml name.
 VALKEY_PORT=56379
+# Each test takes a database of its own and none is reused: restarting frees them all.
+VALKEY_DATABASES=100000
 CONTAINER=shuftle-valkey
 # How many times start checks, a second apart, that Valkey answers before giving up.
 READY_ATTEMPTS=30
@@ -21,7 +23,8 @@ fi
 case "${1:-}" in
 start)
     "$runtime" run --detach --rm --name "$CONTAINER" \
-        --publish "127.0.0.1:$VALKEY_PORT:6379" "$VALKEY_IMAGE"
+        --publish "127.0.0.1:$VALKEY_PORT:6379" "$VALKEY_IMAGE" \
+        valkey-server --databases "$VALKEY_DATABASES"
     attempt=1
     until "$runtime" exec "$CONTAINER" valkey-cli ping >/dev/null 2>&1; do
         if [ "$attempt" -ge "$READY_ATTEMPTS" ]; then

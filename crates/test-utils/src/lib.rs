@@ -1,6 +1,7 @@
 //! Helpers shared by the Shuftle server's tests.
 
 use std::{
+    cell::OnceCell,
     fmt::Debug,
     fs, future,
     net::SocketAddr,
@@ -11,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use aws_lc_rs::{
     encoding::AsDer,
     rsa::{KeyPair, KeySize},
@@ -348,13 +349,55 @@ async fn test_valkey() -> anyhow::Result<MultiplexedConnection> {
         .context("connecting to the test Valkey; run `scripts/db.sh start` first")
 }
 
-/// The URL of the test Valkey named in `config/test.toml`.
+/// The key, in database 0 of the test Valkey, counting the databases handed out to tests.
+const DATABASE_COUNTER: &str = "test:databases";
+
+thread_local! {
+    /// The database of the test running on this thread: the test runner gives each test a thread
+    /// of its own.
+    static DATABASE: OnceCell<i64> = const { OnceCell::new() };
+}
+
+/// The URL of this test's own database on the test Valkey named in `config/test.toml`.
 fn test_valkey_url() -> anyhow::Result<Url> {
     let config: TestConfig = toml::from_str(
         &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
     )
     .with_context(|| format!("reading {TEST_CONFIG}"))?;
-    Ok(config.valkey.url)
+    let mut url = config.valkey.url;
+    let database = match DATABASE.with(|database| database.get().copied()) {
+        Some(database) => database,
+        None => {
+            let taken = take_database(&url)?;
+            DATABASE.with(|database| *database.get_or_init(|| taken))
+        }
+    };
+    url.set_path(&database.to_string());
+    Ok(url)
+}
+
+/// Takes a database no test has used since the Valkey at `url` started.
+fn take_database(url: &Url) -> anyhow::Result<i64> {
+    let mut connection = redis::Client::open(url.as_str())
+        .with_context(|| format!("reading {url}"))?
+        .get_connection()
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")?;
+    let (_, databases): (String, i64) = redis::cmd("CONFIG")
+        .arg("GET")
+        .arg("databases")
+        .query(&mut connection)
+        .context("reading how many databases the test Valkey has")?;
+    let database: i64 = redis::cmd("INCR")
+        .arg(DATABASE_COUNTER)
+        .query(&mut connection)
+        .context("taking a test database")?;
+    ensure!(
+        database < databases,
+        "the test Valkey has no unused database left out of {databases}: restart it with \
+         `scripts/db.sh stop` then `scripts/db.sh start`. If one test run needs more, raise \
+         `VALKEY_DATABASES` in `scripts/db.sh` first"
+    );
+    Ok(database)
 }
 
 /// Runs `future` to completion on a single-threaded runtime of its own, as `#[tokio::test]` does,
