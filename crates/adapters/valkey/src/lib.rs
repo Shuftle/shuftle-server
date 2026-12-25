@@ -22,7 +22,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-pub use queue::EnqueueError;
+pub use queue::{EnqueueError, LineFollower, MATCH_PLAYERS, Offer};
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -430,13 +430,15 @@ impl PlayerFollower {
     /// Returns the error that kept Valkey from answering, or why the queued rules cannot be read.
     pub async fn standing(&mut self) -> anyhow::Result<Standing> {
         let player = self.player;
-        let (watch, queued): (Option<String>, Option<Vec<u8>>) = redis::pipe()
-            .atomic()
-            .get(watch_key(player))
-            .get(queue_key(player))
-            .query_async(&mut self.connection)
-            .await
-            .with_context(|| format!("reading the standing of player {player}"))?;
+        let (watch, queued, offer): (Option<String>, Option<Vec<u8>>, Option<String>) =
+            redis::pipe()
+                .atomic()
+                .get(watch_key(player))
+                .get(queue_key(player))
+                .get(offer_key(player))
+                .query_async(&mut self.connection)
+                .await
+                .with_context(|| format!("reading the standing of player {player}"))?;
         if watch.is_some_and(|watch| watch != self.watch) {
             return Ok(Standing::Replaced);
         }
@@ -447,7 +449,7 @@ impl PlayerFollower {
                 )
             })
             .transpose()?;
-        Ok(Standing::Current { queued })
+        Ok(Standing::Current { queued, offer })
     }
 
     /// Ends the following: unless a newer follower has taken over, the player counts as gone and
@@ -488,6 +490,8 @@ pub enum Standing {
     Current {
         /// The game and rules the player is queued for, if queued.
         queued: Option<wire::Config>,
+        /// The last match offered to the player, which stands only while the player is queued.
+        offer: Option<String>,
     },
 }
 
@@ -551,6 +555,11 @@ fn watch_key(player: PlayerId) -> String {
 /// The key holding the game and rules `player` is queued for.
 fn queue_key(player: PlayerId) -> String {
     format!("player:{player}:queue")
+}
+
+/// The key holding the id of the match offered to `player`.
+fn offer_key(player: PlayerId) -> String {
+    format!("player:{player}:offer")
 }
 
 /// The key of the stream announcing that the follower or the queue of `player` changed.

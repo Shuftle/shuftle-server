@@ -176,6 +176,47 @@ pub async fn test_store() -> anyhow::Result<Store> {
         .context("connecting to the test Valkey; run `scripts/db.sh start` first")
 }
 
+/// Connects to a database of the test Valkey that nothing has used, for each case of a property
+/// test to start empty.
+///
+/// # Errors
+///
+/// Returns the error that kept the file from being read or the connection from opening; run
+/// `scripts/db.sh start` first.
+pub async fn empty_test_store() -> anyhow::Result<Store> {
+    connect_store(&empty_test_database()?).await
+}
+
+/// Connects `count` times to one database of the test Valkey that nothing has used, as that many
+/// servers would.
+///
+/// # Errors
+///
+/// Returns the error that kept the file from being read or a connection from opening; run
+/// `scripts/db.sh start` first.
+pub async fn empty_test_stores(count: usize) -> anyhow::Result<Vec<Store>> {
+    let url = empty_test_database()?;
+    let mut stores = Vec::with_capacity(count);
+    for _ in 0..count {
+        stores.push(connect_store(&url).await?);
+    }
+    Ok(stores)
+}
+
+/// The URL of a database of the test Valkey that nothing has used.
+fn empty_test_database() -> anyhow::Result<Url> {
+    let mut url = configured_valkey_url()?;
+    url.set_path(&take_database(&url)?.to_string());
+    Ok(url)
+}
+
+/// Connects to the test Valkey at `url`.
+async fn connect_store(url: &Url) -> anyhow::Result<Store> {
+    Store::connect(url)
+        .await
+        .context("connecting to the test Valkey; run `scripts/db.sh start` first")
+}
+
 /// How many connections to the test Valkey bear `name`.
 ///
 /// # Errors
@@ -196,8 +237,8 @@ pub async fn connections_named(name: &str) -> anyhow::Result<usize> {
         .count())
 }
 
-/// Whether a connection to the test Valkey bearing `name` is blocked, waiting for something to
-/// read.
+/// Whether a connection to this test's database bearing `name` is blocked, waiting for something
+/// to read.
 ///
 /// # Errors
 ///
@@ -211,9 +252,12 @@ pub async fn is_waiting(name: &str) -> anyhow::Result<bool> {
         .await
         .context("listing the test Valkey's connections")?;
     let field = format!("name={name}");
+    // Every test server names some of its connections alike.
+    let database = format!("db={}", test_valkey_url()?.path().trim_start_matches('/'));
     Ok(clients.lines().any(|client| {
         let mut parts = client.split(' ');
         parts.clone().any(|part| part == field)
+            && parts.clone().any(|part| part == database)
             && parts.any(|part| {
                 part.strip_prefix("flags=")
                     .is_some_and(|flags| flags.contains('b'))
@@ -360,11 +404,7 @@ thread_local! {
 
 /// The URL of this test's own database on the test Valkey named in `config/test.toml`.
 fn test_valkey_url() -> anyhow::Result<Url> {
-    let config: TestConfig = toml::from_str(
-        &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
-    )
-    .with_context(|| format!("reading {TEST_CONFIG}"))?;
-    let mut url = config.valkey.url;
+    let mut url = configured_valkey_url()?;
     let database = match DATABASE.with(|database| database.get().copied()) {
         Some(database) => database,
         None => {
@@ -374,6 +414,15 @@ fn test_valkey_url() -> anyhow::Result<Url> {
     };
     url.set_path(&database.to_string());
     Ok(url)
+}
+
+/// The URL of the test Valkey named in `config/test.toml`.
+fn configured_valkey_url() -> anyhow::Result<Url> {
+    let config: TestConfig = toml::from_str(
+        &fs::read_to_string(TEST_CONFIG).with_context(|| format!("reading {TEST_CONFIG}"))?,
+    )
+    .with_context(|| format!("reading {TEST_CONFIG}"))?;
+    Ok(config.valkey.url)
 }
 
 /// Takes a database no test has used since the Valkey at `url` started.
