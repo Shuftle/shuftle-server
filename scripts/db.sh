@@ -22,7 +22,9 @@ fi
 
 case "${1:-}" in
 start)
-    "$runtime" run --detach --rm --name "$CONTAINER" \
+    # Connections reach the container from an address that is not its loopback, so each closed one
+    # would hold a port for a minute, and the tests open more of them than there are ports.
+    "$runtime" run --detach --rm --name "$CONTAINER" --sysctl net.ipv4.tcp_tw_reuse=1 \
         --publish "127.0.0.1:$VALKEY_PORT:6379" "$VALKEY_IMAGE" \
         valkey-server --databases "$VALKEY_DATABASES"
     attempt=1
