@@ -682,6 +682,7 @@ dependencies = [
  "bytes",
  "clap",
  "fail-parallel",
+ "futures-util",
  "grpc",
  "headers",
  "http",
