@@ -383,6 +383,36 @@ pub async fn set_table_ttl(table_id: &str, seconds: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Expires the offer `offer_id` at once, as if no one had started its match in time.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn expire_offer(offer_id: &str) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    for key in ["", ":rules", ":seats"].map(|part| format!("offer:{offer_id}{part}")) {
+        let () = connection
+            .expire(&key, 0)
+            .await
+            .with_context(|| format!("expiring {key}"))?;
+    }
+    Ok(())
+}
+
+/// Puts a value that takes no steps where the table `table_id` keeps them, so that storing the
+/// table fails.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn block_table_steps(table_id: &str) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    connection
+        .set(format!("table:{table_id}:steps"), "no stream")
+        .await
+        .with_context(|| format!("blocking the steps of table {table_id}"))
+}
+
 /// A connection to the test Valkey.
 async fn test_valkey() -> anyhow::Result<MultiplexedConnection> {
     let url = test_valkey_url()?;

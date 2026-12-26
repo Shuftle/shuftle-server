@@ -4,6 +4,7 @@ mod auth;
 pub mod config;
 mod gameflow;
 mod matchmaking;
+mod starter;
 mod table;
 
 #[cfg(feature = "testing")]
@@ -29,9 +30,10 @@ use proto::{
         version_service_server::{VersionService, VersionServiceServer},
     },
 };
+use starter::start_games;
 use table::Tables;
 use tables::TableId;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response, Status,
@@ -68,6 +70,9 @@ const FOLLOW_BLOCK: Duration = Duration::from_secs(10);
 
 /// How many messages wait for a stream's reader before the server waits too.
 const SUBSCRIBER_BUFFER: usize = 16;
+
+/// How long background work pauses after Valkey failed it, before trying again.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Serves every service on `listener`, over gRPC and gRPC-Web to the browser pages `cors` allows,
 /// until `shutdown` completes, keeping live state in `store`. Calls outside the public services
@@ -132,6 +137,7 @@ async fn serve_tables(
         }
     };
     let matchmaking = matchmake(tables.store.clone(), stopping.clone());
+    let starting = start_games(tables.store.clone(), stopping.clone());
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -155,8 +161,9 @@ async fn serve_tables(
     );
     // TCP_NODELAY as tonic enables it by default; its builder setting skips a listener passed in.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-    // Stops with the server's shutdown.
+    // Both stop with the server's shutdown.
     tokio::spawn(matchmaking);
+    tokio::spawn(starting);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
@@ -205,6 +212,24 @@ impl VersionService for Version {
         Ok(Response::new(GetVersionResponse {
             version: Some(version),
         }))
+    }
+}
+
+/// Runs `work`, which returns only when Valkey fails, again after each failure and a pause, until
+/// `shutdown` is cancelled.
+async fn until_shutdown<F>(shutdown: CancellationToken, work: impl Fn() -> F)
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let working = async {
+        loop {
+            work().await.ok();
+            sleep(RETRY_PAUSE).await;
+        }
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = working => {}
     }
 }
 

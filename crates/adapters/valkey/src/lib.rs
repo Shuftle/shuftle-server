@@ -1,6 +1,8 @@
 //! Live state in Valkey: the tables being played and what each player is doing.
 
+mod notes;
 mod queue;
+mod start;
 
 use std::{collections::HashMap, fmt::Display, time::Duration};
 
@@ -9,7 +11,7 @@ use identity::PlayerId;
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
 use redis::{
-    AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline,
+    AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline, RedisError,
     aio::{ConnectionManager, MultiplexedConnection},
     streams::{StreamId, StreamMaxlen, StreamRangeReply, StreamReadOptions, StreamReadReply},
 };
@@ -23,6 +25,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub use queue::{AnswerError, EnqueueError, LeaveError, LineFollower, MATCH_PLAYERS, Offer};
+pub use start::{AnyNewTable, ReadyFollower, ReadyMatch};
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -55,6 +58,12 @@ const ACCEPTED: &str = "accepted";
 
 /// The answer of a player who declined an offer, in the offer's record.
 const DECLINED: &str = "declined";
+
+/// The key of the set of matches every player has accepted whose game has not started.
+const READY_KEY: &str = "matches:ready";
+
+/// The key of the stream announcing that a match is ready to start.
+const READY_CHANGES_KEY: &str = "matches:ready:changes";
 
 /// The stream entry id below every real one, to read a stream from its start.
 const NO_ENTRY: &str = "0-0";
@@ -202,44 +211,7 @@ impl Store {
     /// Returns the error that kept Valkey from storing the table.
     pub async fn create_table(&self, table: AnyTable) -> anyhow::Result<TableId> {
         let id = TableId::random();
-        let (game, seats, records) = match &table {
-            AnyTable::Tressette(table) => (
-                Game::Tressette((*table.config()).into()),
-                table
-                    .seats()
-                    .iter()
-                    .map(|&(seat, player)| (player.to_string(), tressette_seat_name(seat)))
-                    .collect::<Vec<_>>(),
-                table
-                    .log()
-                    .iter()
-                    .cloned()
-                    .map(tressette_record)
-                    .collect::<Vec<_>>(),
-            ),
-        };
-        let config = wire::Config {
-            game: Some(game),
-            time_control: None,
-        };
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .set(config_key(id), config.encode_to_vec())
-            .ignore()
-            .hset_multiple(seats_key(id), &seats)
-            .ignore();
-        pipe.add_command(steps_entry(id, StepNo(0), &records))
-            .ignore();
-        for (player, _) in &seats {
-            pipe.xadd_maxlen(
-                player_key(player),
-                StreamMaxlen::Equals(PLAYER_ENTRIES),
-                "*",
-                &[(TABLE_FIELD, id.to_string())],
-            )
-            .ignore();
-        }
-        expire_later(&mut pipe, id, seats.iter().map(|(player, _)| player));
+        let (pipe, ..) = table_writes(id, &table);
         let mut connection = self.connection.clone();
         pipe.query_async::<()>(&mut connection)
             .await
@@ -289,14 +261,7 @@ impl Store {
         pipe.query_async::<()>(&mut connection)
             .await
             .map_err(|error| {
-                let refused = error.clone().into_server_errors().is_some_and(|errors| {
-                    errors.iter().any(|(_, error)| {
-                        error
-                            .details()
-                            .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
-                    })
-                });
-                if refused {
+                if is_entry_refused(&error) {
                     AppendError::Conflict
                 } else {
                     AppendError::Internal(
@@ -429,24 +394,33 @@ impl PlayerFollower {
         }
     }
 
-    /// Whether this is still the player's follower and, if so, what the player is queued for.
+    /// Whether this is still the player's follower and, if so, what the player is queued for. Moves
+    /// on to the table the player is seated at, read at the same moment.
     ///
     /// # Errors
     ///
     /// Returns the error that kept Valkey from answering, or why the queued rules cannot be read.
     pub async fn standing(&mut self) -> anyhow::Result<Standing> {
         let player = self.player;
-        let (watch, queued, offer): (Option<String>, Option<Vec<u8>>, Option<String>) =
-            redis::pipe()
-                .atomic()
-                .get(watch_key(player))
-                .get(queue_key(player))
-                .get(offer_key(player))
-                .query_async(&mut self.connection)
-                .await
-                .with_context(|| format!("reading the standing of player {player}"))?;
+        let (watch, queued, offer, seatings): (
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<String>,
+            StreamRangeReply,
+        ) = redis::pipe()
+            .atomic()
+            .get(watch_key(player))
+            .get(queue_key(player))
+            .get(offer_key(player))
+            .xrevrange_count(player_key(player), "+", "-", PLAYER_ENTRIES)
+            .query_async(&mut self.connection)
+            .await
+            .with_context(|| format!("reading the standing of player {player}"))?;
         if watch.is_some_and(|watch| watch != self.watch) {
             return Ok(Standing::Replaced);
+        }
+        if let Some(entry) = seatings.ids.first() {
+            self.take(entry)?;
         }
         let offer = match offer {
             Some(id) => Some(self.offer_standing(id).await?),
@@ -546,6 +520,66 @@ fn seating_table(player: PlayerId, entry: &StreamId) -> anyhow::Result<TableId> 
         .with_context(|| format!("the stored table {table:?} should be a table id. This is a bug."))
 }
 
+/// The writes storing `table` under `id`, with its players seated at it, as one transaction, and
+/// the rules and players of the table.
+fn table_writes(id: TableId, table: &AnyTable) -> (Pipeline, wire::Config, Vec<PlayerId>) {
+    let (game, players, seats, records) = match table {
+        AnyTable::Tressette(table) => (
+            Game::Tressette((*table.config()).into()),
+            table
+                .seats()
+                .iter()
+                .map(|&(_, player)| player)
+                .collect::<Vec<_>>(),
+            table
+                .seats()
+                .iter()
+                .map(|&(seat, player)| (player.to_string(), tressette_seat_name(seat)))
+                .collect::<Vec<_>>(),
+            table
+                .log()
+                .iter()
+                .cloned()
+                .map(tressette_record)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let config = wire::Config {
+        game: Some(game),
+        time_control: None,
+    };
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .set(config_key(id), config.encode_to_vec())
+        .ignore()
+        .hset_multiple(seats_key(id), &seats)
+        .ignore();
+    pipe.add_command(steps_entry(id, StepNo(0), &records))
+        .ignore();
+    for &player in &players {
+        pipe.xadd_maxlen(
+            player_key(player),
+            StreamMaxlen::Equals(PLAYER_ENTRIES),
+            "*",
+            &[(TABLE_FIELD, id.to_string())],
+        )
+        .ignore();
+    }
+    expire_later(&mut pipe, id, players.iter());
+    (pipe, config, players)
+}
+
+/// Whether `error` is Valkey refusing a stream entry because the stream already holds it.
+fn is_entry_refused(error: &RedisError) -> bool {
+    error.clone().into_server_errors().is_some_and(|errors| {
+        errors.iter().any(|(_, error)| {
+            error
+                .details()
+                .is_some_and(|detail| detail.contains(ID_NOT_ABOVE_LAST))
+        })
+    })
+}
+
 /// Adds to `pipe` the commands setting every key of the table `id` and the records of its
 /// `players` to expire `TABLE_TTL_SECONDS` from now.
 fn expire_later(pipe: &mut Pipeline, id: TableId, players: impl Iterator<Item = impl Display>) {
@@ -594,6 +628,11 @@ fn offer_key(player: impl Display) -> String {
 /// The key of the record of the offer `id`: each of its players and their answer.
 fn offer_record_key(id: &str) -> String {
     format!("offer:{id}")
+}
+
+/// The key holding the seat each player of the offer `id` is to take.
+fn offer_seats_key(id: &str) -> String {
+    format!("offer:{id}:seats")
 }
 
 /// The key holding the game and rules the players of the offer `id` queued for.
@@ -648,21 +687,7 @@ fn read_table(
         .context("the stored config should name a game. This is a bug.")?
     {
         Game::Tressette(config) => {
-            let config = tressette::Config::try_from(config)
-                .context("the stored tressette config should be valid. This is a bug.")?;
-            let players = seats
-                .into_iter()
-                .map(|(player, seat)| {
-                    let player = player.parse().with_context(|| {
-                        format!(
-                            "the stored player {player:?} should be a player id. This is a bug."
-                        )
-                    })?;
-                    Ok((tressette_seat(&seat)?, player))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let table = NewTable::new(config, players)
-                .context("the stored players should fill every seat once. This is a bug.")?;
+            let table = tressette_table(config, seats)?;
             let steps = records
                 .into_iter()
                 .map(|record| match record.game {
@@ -678,6 +703,26 @@ fn read_table(
             Ok(AnyTable::Tressette(table))
         }
     }
+}
+
+/// The tressette table seating `seats`, stored by player, under the stored rules `config`.
+fn tressette_table(
+    config: proto::shuftle::tressette::v1alpha1::Config,
+    seats: HashMap<String, String>,
+) -> anyhow::Result<NewTable<Tressette>> {
+    let config = tressette::Config::try_from(config)
+        .context("the stored tressette config should be valid. This is a bug.")?;
+    let players = seats
+        .into_iter()
+        .map(|(player, seat)| {
+            let player = player.parse().with_context(|| {
+                format!("the stored player {player:?} should be a player id. This is a bug.")
+            })?;
+            Ok((tressette_seat(&seat)?, player))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    NewTable::new(config, players)
+        .context("the stored players should fill every seat once. This is a bug.")
 }
 
 /// How a tressette seat is stored.
@@ -747,4 +792,14 @@ pub enum AppendError {
     /// Valkey failed.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),
+}
+
+/// The key of the line for the game and rules `config`: its players, scored by when they joined.
+fn line_key(config: &wire::Config) -> Vec<u8> {
+    line_key_of(&config.encode_to_vec())
+}
+
+/// The key of the line for the encoded game and rules `rules`.
+fn line_key_of(rules: &[u8]) -> Vec<u8> {
+    [b"line:".as_slice(), rules].concat()
 }

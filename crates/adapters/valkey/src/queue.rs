@@ -9,17 +9,23 @@ use proto::shuftle::table::v1alpha1 as wire;
 use redis::{Script, aio::ConnectionManager};
 use thiserror::Error;
 
-use redis::{
-    AsyncCommands,
-    aio::MultiplexedConnection,
-    streams::{StreamRangeReply, StreamReadOptions, StreamReadReply},
+use redis::AsyncCommands;
+use shuftlib::{
+    rand::{
+        SeedableRng,
+        rngs::{StdRng, SysRng},
+        seq::SliceRandom,
+    },
+    tressette::Seat,
 };
-use shuftlib::tressette::Seat;
 use uuid::Uuid;
 
 use crate::{
-    ACCEPTED, CHANGE_FIELD, DECLINED, NO_ENTRY, PLAYER_ENTRIES, Store, changes_key, offer_key,
-    offer_record_key, offer_rules_key, queue_key, watch_key,
+    ACCEPTED, CHANGE_FIELD, DECLINED, PLAYER_ENTRIES, READY_CHANGES_KEY, READY_KEY, Store,
+    changes_key, line_key, line_key_of,
+    notes::{NOTE_ENTRIES, NoteFollower},
+    offer_key, offer_record_key, offer_rules_key, offer_seats_key, queue_key, tressette_seat_name,
+    watch_key,
 };
 
 /// How many players a match takes: one per seat.
@@ -33,9 +39,6 @@ const LINES_KEY: &str = "lines";
 
 /// The key of the stream announcing that a line has changed. Only an entry's arrival matters.
 const LINE_CHANGES_KEY: &str = "lines:changes";
-
-/// How many entries the line changes stream keeps: one is enough to wake those waiting.
-const LINE_ENTRIES: usize = 1;
 
 /// What a player's score in a line grows by while offered a match, putting them behind every player
 /// still waiting without losing their place. A score is when the player joined, in microseconds
@@ -71,16 +74,17 @@ static ENQUEUE: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
-/// Marks the players `ARGV[7..]` in the line `KEYS[1]` with `ARGV[6]` and offers them the match
-/// `ARGV[2]`, if they are still the first waiting in line and all still queued for the config
+/// Marks the players from `ARGV[7]` on in the line `KEYS[1]` with `ARGV[6]` and offers them the
+/// match `ARGV[2]`, if they are still the first waiting in line and all still queued for the config
 /// `ARGV[1]`. Those who are not queued for it anymore are dropped from the line. `KEYS`: line, then
 /// each player's queue, then each one's offer, then each one's changes, then the offer's record,
-/// holding each player's answer, then the offer's rules. `ARGV`: config, offer, seconds the offer
-/// lasts, entries a changes stream keeps, change field, mark, players.
+/// holding each player's answer, then the offer's rules and seats. `ARGV`: config, offer, seconds
+/// the offer lasts, entries a changes stream keeps, change field, mark, players, then their seats
+/// in the same order.
 static CLAIM: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-        local players = #ARGV - 6
+        local players = (#ARGV - 6) / 2
         local first = redis.call('ZRANGE', KEYS[1], '-inf', '(' .. ARGV[6], 'BYSCORE', 'LIMIT', 0, players)
         for i = 1, players do
             if first[i] ~= ARGV[6 + i] then
@@ -101,10 +105,12 @@ static CLAIM: LazyLock<Script> = LazyLock::new(|| {
             redis.call('ZINCRBY', KEYS[1], ARGV[6], ARGV[6 + i])
             redis.call('SET', KEYS[1 + players + i], ARGV[2], 'EX', ARGV[3])
             redis.call('HSET', KEYS[2 + 3 * players], ARGV[6 + i], '')
+            redis.call('HSET', KEYS[4 + 3 * players], ARGV[6 + i], ARGV[6 + players + i])
             local changes = KEYS[1 + 2 * players + i]
             redis.call('XADD', changes, 'NOMKSTREAM', 'MAXLEN', ARGV[4], '*', ARGV[5], 'offer')
         end
         redis.call('EXPIRE', KEYS[2 + 3 * players], ARGV[3])
+        redis.call('EXPIRE', KEYS[4 + 3 * players], ARGV[3])
         redis.call('SET', KEYS[3 + 3 * players], ARGV[1], 'EX', ARGV[3])
         return 'claimed'
         ",
@@ -112,13 +118,16 @@ static CLAIM: LazyLock<Script> = LazyLock::new(|| {
 });
 
 /// Records that the player `ARGV[1]` answered `ARGV[2]` to the offer and tells every player offered
-/// it, unless the player is not one of them or someone has declined.
-/// `KEYS`: the offer's record, then each player's changes. `ARGV`: player, answer, entries a
-/// changes stream keeps, change field, the answer that closes an offer.
+/// it, unless the player is not one of them or someone has declined. The answer by which all have
+/// accepted lists the offer `ARGV[6]` as ready to start. `KEYS`: the offer's record, the ready
+/// offers, the stream announcing them, then each player's changes. `ARGV`: player, answer, entries
+/// a changes stream keeps, change field, the answer that closes an offer, offer, the answer that
+/// accepts it, entries the stream of ready offers keeps.
 static ANSWER: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-        if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
+        local mine = redis.call('HGET', KEYS[1], ARGV[1])
+        if not mine then
             return 'closed'
         end
         for _, answer in ipairs(redis.call('HVALS', KEYS[1])) do
@@ -127,9 +136,20 @@ static ANSWER: LazyLock<Script> = LazyLock::new(|| {
             end
         end
         redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-        for i = 2, #KEYS do
+        for i = 4, #KEYS do
             redis.call('XADD', KEYS[i], 'NOMKSTREAM', 'MAXLEN', ARGV[3], '*', ARGV[4], 'offer')
         end
+        -- Accepting again lists nothing: the game may have started and ended already.
+        if mine == ARGV[7] then
+            return 'answered'
+        end
+        for _, answer in ipairs(redis.call('HVALS', KEYS[1])) do
+            if answer ~= ARGV[7] then
+                return 'answered'
+            end
+        end
+        redis.call('SADD', KEYS[2], ARGV[6])
+        redis.call('XADD', KEYS[3], 'MAXLEN', ARGV[8], '*', ARGV[4], 'ready')
         return 'answered'
         ",
     )
@@ -140,9 +160,9 @@ static ANSWER: LazyLock<Script> = LazyLock::new(|| {
 /// The decliner leaves the queue and the line, and the others go back to their places, except those
 /// no longer watching, who leave too. Given a watch in `ARGV[8]`, does nothing unless it is still
 /// the player's, and forgets it if they have accepted. `KEYS`: the offer's record, the line, line
-/// changes, the decliner's queue and watch, then each player's offer, then each one's changes, watch
-/// and queue. `ARGV`: player, offer, answer, entries a changes stream keeps, change field, mark,
-/// entries the line changes stream keeps, watch, the answer that binds a player, players.
+/// changes, the decliner's queue and watch, then each player's offer, then each one's changes,
+/// watch and queue. `ARGV`: player, offer, answer, entries a changes stream keeps, change field,
+/// mark, entries the line changes stream keeps, watch, the answer that binds a player, players.
 static DECLINE: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
@@ -255,7 +275,7 @@ impl Store {
             .arg(PLAYER_ENTRIES)
             .arg(CHANGE_FIELD)
             .arg(player.to_string())
-            .arg(LINE_ENTRIES)
+            .arg(NOTE_ENTRIES)
             .invoke_async(&mut connection)
             .await
             .with_context(|| format!("queuing player {player}"))
@@ -361,6 +381,12 @@ impl Store {
             }
             claim.key(offer_record_key(&offer));
             claim.key(offer_rules_key(&offer));
+            claim.key(offer_seats_key(&offer));
+            let mut seats = Seat::ALL;
+            seats.shuffle(&mut StdRng::try_from_rng(&mut SysRng).context("seeding the seats")?);
+            for seat in seats {
+                claim.arg(tressette_seat_name(seat));
+            }
             let outcome: String = claim
                 .invoke_async(&mut connection)
                 .await
@@ -394,11 +420,16 @@ impl Store {
         let mut answer = ANSWER.prepare_invoke();
         answer
             .key(record)
+            .key(READY_KEY)
+            .key(READY_CHANGES_KEY)
             .arg(player.to_string())
             .arg(ACCEPTED)
             .arg(PLAYER_ENTRIES)
             .arg(CHANGE_FIELD)
-            .arg(DECLINED);
+            .arg(DECLINED)
+            .arg(offer)
+            .arg(ACCEPTED)
+            .arg(NOTE_ENTRIES);
         for player in players {
             answer.key(changes_key(player));
         }
@@ -432,32 +463,15 @@ impl Store {
     /// Returns the error that kept the connection from opening or Valkey from answering, or why
     /// Valkey cannot block for `block`.
     pub async fn line_follower(&self, block: Duration) -> anyhow::Result<LineFollower> {
-        let (mut connection, block_ms) = self.blocking_connection("lines", block).await?;
-        // Read before the lines are: a change in between then ends the first wait.
-        let latest: StreamRangeReply = connection
-            .xrevrange_count(LINE_CHANGES_KEY, "+", "-", LINE_ENTRIES)
+        NoteFollower::new(self, "lines", LINE_CHANGES_KEY, block)
             .await
-            .context("reading the last change to the lines")?;
-        let last_change = latest
-            .ids
-            .into_iter()
-            .next()
-            .map_or_else(|| NO_ENTRY.to_owned(), |entry| entry.id);
-        Ok(LineFollower {
-            connection,
-            block_ms,
-            last_change,
-        })
+            .map(|notes| LineFollower { notes })
     }
 }
 
 /// A connection waiting for changes to the lines.
 pub struct LineFollower {
-    connection: MultiplexedConnection,
-    /// How long each read blocks, in milliseconds.
-    block_ms: usize,
-    /// The id of the last line change read.
-    last_change: String,
+    notes: NoteFollower,
 }
 
 impl LineFollower {
@@ -468,6 +482,7 @@ impl LineFollower {
     /// Returns the error that kept Valkey from answering, or why a line's rules cannot be read.
     pub async fn lines(&mut self) -> anyhow::Result<Vec<wire::Config>> {
         let lines: Vec<Vec<u8>> = self
+            .notes
             .connection
             .smembers(LINES_KEY)
             .await
@@ -488,21 +503,7 @@ impl LineFollower {
     ///
     /// Returns the error that kept Valkey from answering.
     pub async fn wait(&mut self) -> anyhow::Result<()> {
-        let options = StreamReadOptions::default().block(self.block_ms);
-        loop {
-            let reply: Option<StreamReadReply> = self
-                .connection
-                .xread_options(&[LINE_CHANGES_KEY], &[&self.last_change], &options)
-                .await
-                .context("waiting for a change to the lines")?;
-            let latest = reply
-                .and_then(|reply| reply.keys.into_iter().next())
-                .and_then(|stream| stream.ids.into_iter().next_back());
-            if let Some(entry) = latest {
-                self.last_change = entry.id;
-                return Ok(());
-            }
-        }
+        self.notes.wait().await
     }
 }
 
@@ -511,16 +512,6 @@ impl LineFollower {
 pub struct Offer {
     /// The players offered the match, first in line first.
     pub players: Vec<PlayerId>,
-}
-
-/// The key of the line for the game and rules `config`: its players, scored by when they joined.
-fn line_key(config: &wire::Config) -> Vec<u8> {
-    line_key_of(&config.encode_to_vec())
-}
-
-/// The key of the line for the encoded game and rules `rules`.
-fn line_key_of(rules: &[u8]) -> Vec<u8> {
-    [b"line:".as_slice(), rules].concat()
 }
 
 /// What the script answering the offer `offer` came to.
@@ -565,7 +556,7 @@ async fn decline(
         .arg(PLAYER_ENTRIES)
         .arg(CHANGE_FIELD)
         .arg(OFFERED_MARK)
-        .arg(LINE_ENTRIES)
+        .arg(NOTE_ENTRIES)
         .arg(watch.unwrap_or_default())
         .arg(ACCEPTED);
     for player in &players {
