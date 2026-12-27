@@ -20,7 +20,7 @@ use futures_util::FutureExt;
 use gameflow::Gameflows;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use identity::PlayerId;
-use matchmaking::{Matchmaking, matchmake};
+use matchmaking::{Matchmaking, matchmake, time_out_offers};
 use proto::{
     PROTOCOL_VERSION,
     shuftle::gameflow::v1alpha1::gameflow_service_server::GameflowServiceServer,
@@ -139,6 +139,7 @@ async fn serve_tables(
     };
     let matchmaking = matchmake(tables.store.clone(), stopping.clone());
     let starting = start_games(tables.store.clone(), stopping.clone());
+    let timing_out = time_out_offers(tables.store.clone(), stopping.clone());
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -162,9 +163,10 @@ async fn serve_tables(
     );
     // TCP_NODELAY as tonic enables it by default; its builder setting skips a listener passed in.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-    // Both stop with the server's shutdown.
+    // All stop with the server's shutdown.
     tokio::spawn(matchmaking);
     tokio::spawn(starting);
+    tokio::spawn(timing_out);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await

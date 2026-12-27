@@ -9,6 +9,7 @@ use proto::shuftle::{
     table::v1alpha1::{self as table_wire, config::Game},
 };
 use shuftlib::tressette;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use valkey::{AnswerError, EnqueueError, LeaveError, Store};
@@ -18,6 +19,18 @@ use crate::{FOLLOW_BLOCK, caller, internal_status, unfinished_game, until_shutdo
 /// cancelled.
 pub async fn matchmake(store: Store, shutdown: CancellationToken) {
     until_shutdown(shutdown, || offer_as_lines_fill(&store)).await;
+}
+
+/// Closes the offers of `store` as their time to answer runs out, until `shutdown` is cancelled.
+pub async fn time_out_offers(store: Store, shutdown: CancellationToken) {
+    until_shutdown(shutdown, || time_out_as_offers_run_out(&store)).await;
+}
+
+/// Closes the offers of `store` already overdue, then each as it becomes so.
+async fn time_out_as_offers_run_out(store: &Store) -> anyhow::Result<()> {
+    loop {
+        sleep(store.close_overdue_offers().await?).await;
+    }
 }
 
 /// Offers every match the lines of `store` hold, then those they come to hold.

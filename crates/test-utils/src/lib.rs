@@ -399,6 +399,30 @@ pub async fn expire_offer(offer_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Leaves `left` to answer the offer `offer_id`, if it still awaits answers.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn set_time_to_answer(offer_id: &str, left: Duration) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    let (seconds, microseconds): (u64, u64) = redis::cmd("TIME")
+        .query_async(&mut connection)
+        .await
+        .context("reading the time of the test Valkey")?;
+    let deadline = (Duration::from_secs(seconds) + Duration::from_micros(microseconds) + left)
+        .as_micros()
+        .to_string();
+    redis::cmd("ZADD")
+        .arg("offers:deadlines")
+        .arg("XX")
+        .arg(deadline)
+        .arg(offer_id)
+        .exec_async(&mut connection)
+        .await
+        .with_context(|| format!("setting the time to answer the offer {offer_id}"))
+}
+
 /// Puts a value that takes no steps where the table `table_id` keeps them, so that storing the
 /// table fails.
 ///

@@ -31,7 +31,7 @@ use shuftlib::{
 use tables::{Move, NewTable, StepNo, Table};
 use test_utils::{
     Claims, TestKey, check_against_server, connections_named, dealt_table, set_table_ttl,
-    spawn_server, spawn_server_until, test_store, unshuffled_deal,
+    set_time_to_answer, spawn_server, spawn_server_until, test_store, unshuffled_deal,
 };
 use tokio::{
     sync::oneshot,
@@ -698,6 +698,70 @@ async fn four_queued_players_are_offered_a_match() -> anyhow::Result<()> {
             .all(|id| id.is_some() && Some(id) == proposals.first()),
         "got {proposals:?}, expected one proposal for all four"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_offered_player_sees_the_time_left_to_answer() -> anyhow::Result<()> {
+    let address = spawn_server().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut watchers = Vec::new();
+    for player in &players {
+        watchers.push(open_watch(address, player).await?);
+    }
+    for player in &players {
+        enqueue(address, player, config.clone()).await??;
+    }
+
+    let watcher = watchers.first_mut().context("four players")?;
+    let left = next_proposal(watcher, &config).await?.time_to_answer;
+
+    let left = left.map(Duration::try_from).transpose()?;
+    ensure!(
+        left.is_some_and(|left| left > Duration::from_secs(10) && left <= Duration::from_secs(20)),
+        "got {left:?}, expected most of 20 s left"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_starting_up_times_out_the_offers_already_overdue() -> anyhow::Result<()> {
+    // The offer is made and runs out with no server running.
+    let store = test_store().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut followers = Vec::new();
+    for player in &players {
+        let id: PlayerId = player.parse()?;
+        followers.push(store.player_follower(id, MESSAGE_WAIT).await?);
+        store.enqueue(id, &config).await?;
+    }
+    store
+        .offer_match(&config)
+        .await?
+        .context("no match was offered")?;
+    let Standing::Current {
+        offer: Some(offer), ..
+    } = followers
+        .first_mut()
+        .context("four players")?
+        .standing()
+        .await?
+    else {
+        anyhow::bail!("the first player should have been offered a match");
+    };
+    set_time_to_answer(&offer.id, Duration::ZERO).await?;
+
+    let address = spawn_server().await?;
+
+    let player = players.first().context("four players")?;
+    let mut watcher = watch(address, player).await?;
+    timeout(HANG_GUARD, async {
+        while next_message(&mut watcher).await? != idle() {}
+        anyhow::Ok(())
+    })
+    .await??;
     Ok(())
 }
 

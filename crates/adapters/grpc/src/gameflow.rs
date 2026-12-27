@@ -223,7 +223,12 @@ fn match_proposed(offer: OfferStanding) -> Result<MatchProposed, Status> {
         .map_err(internal_status)?;
     Ok(MatchProposed {
         proposal_id: Some(ProposalId { value: offer.id }),
-        time_to_answer: None,
+        time_to_answer: offer
+            .time_left
+            .map(TryInto::try_into)
+            .transpose()
+            .context("the time to answer should fit a protobuf duration. This is a bug.")
+            .map_err(internal_status)?,
         accepted,
         needed,
     })

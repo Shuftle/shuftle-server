@@ -65,6 +65,9 @@ const READY_KEY: &str = "matches:ready";
 /// The key of the stream announcing that a match is ready to start.
 const READY_CHANGES_KEY: &str = "matches:ready:changes";
 
+/// The key of the set of offers awaiting answers, each scored by its deadline.
+const DEADLINES_KEY: &str = "offers:deadlines";
+
 /// The stream entry id below every real one, to read a stream from its start.
 const NO_ENTRY: &str = "0-0";
 
@@ -444,7 +447,12 @@ impl PlayerFollower {
             .await
             .with_context(|| format!("reading the answers to the offer {id}"))?;
         let accepted = answers.iter().filter(|&answer| answer == ACCEPTED).count();
-        Ok(OfferStanding { id, accepted })
+        let time_left = queue::time_left(&mut self.connection, &id).await?;
+        Ok(OfferStanding {
+            id,
+            accepted,
+            time_left,
+        })
     }
 
     /// Ends the following: unless a newer follower has taken over, the player counts as gone and
@@ -496,6 +504,8 @@ pub struct OfferStanding {
     pub id: String,
     /// How many of its players have accepted it.
     pub accepted: usize,
+    /// How long its players still have to answer, unless none is awaited.
+    pub time_left: Option<Duration>,
 }
 
 /// The latest entry of the gameflow of `player`, if any.
