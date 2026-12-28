@@ -21,6 +21,7 @@ use tokio::{sync::Mutex, time::Instant};
 use tonic::Status;
 use tower_layer::Layer;
 use tower_service::Service;
+use tracing::{error, warn};
 use url::Url;
 
 use crate::config::Auth;
@@ -108,7 +109,11 @@ where
                     request.extensions_mut().insert(player);
                     inner.call(request).await
                 }
-                Err(refusal) => Ok(refusal.into_status().into_http()),
+                Err(refusal) => {
+                    // The status tells the caller what to do; only the log tells why.
+                    refusal.log();
+                    Ok(refusal.into_status().into_http())
+                }
             }
         })
     }
@@ -239,7 +244,12 @@ impl SigningKeys {
         }
         let keys = Arc::clone(self);
         // A failed refresh is recorded in `missed_at`; calls keep using the cached keys.
-        tokio::spawn(async move { keys.refetch(&mut missed_at).await });
+        tokio::spawn(async move {
+            if let Err(refusal) = keys.refetch(&mut missed_at).await {
+                let error = format!("{:#}", refusal.cause());
+                warn!(error, "refreshing the signing keys failed");
+            }
+        });
     }
 
     /// Fetches the key set into the cache, recording a miss in `missed_at` when the fetch fails.
@@ -310,6 +320,24 @@ enum Refusal {
 }
 
 impl Refusal {
+    /// Why the call is refused.
+    const fn cause(&self) -> &anyhow::Error {
+        match self {
+            Self::Unauthenticated(cause) | Self::Unavailable(cause) | Self::Internal(cause) => {
+                cause
+            }
+        }
+    }
+
+    /// Logs why the call is refused.
+    fn log(&self) {
+        let error = format!("{:#}", self.cause());
+        match self {
+            Self::Unauthenticated(_) | Self::Unavailable(_) => warn!(error, "call refused"),
+            Self::Internal(_) => error!(error, "call refused"),
+        }
+    }
+
     /// The gRPC status telling the caller what to do.
     fn into_status(self) -> Status {
         let message = self.to_string();

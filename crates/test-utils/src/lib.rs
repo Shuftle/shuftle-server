@@ -3,10 +3,10 @@
 use std::{
     cell::OnceCell,
     fmt::Debug,
-    fs, future,
+    fs, future, io,
     net::SocketAddr,
     sync::{
-        Arc, LazyLock, RwLock,
+        Arc, LazyLock, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -51,6 +51,7 @@ use shuftlib::{
 };
 use tables::{NewTable, Table};
 use tokio::{net::TcpListener, runtime::Builder};
+use tracing::subscriber::DefaultGuard;
 use url::Url;
 use uuid::Uuid;
 use valkey::Store;
@@ -949,4 +950,50 @@ pub fn dealt_table() -> anyhow::Result<Table<Tressette>> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let table = NewTable::<Tressette>::new(tressette::Config::default(), players)?;
     Ok(Table::start(table, unshuffled_deal()?)?)
+}
+
+/// What the code running on this thread logged since [`capture_logs`].
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    /// The log lines so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the lines cannot be read.
+    pub fn text(&self) -> anyhow::Result<String> {
+        let bytes = self
+            .0
+            .lock()
+            .map_err(|error| anyhow!("reading the logs: {error}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps what this thread logs until the returned guard drops. A server started on a
+/// single-threaded test runtime runs on this thread, so its logs are kept too.
+#[must_use]
+pub fn capture_logs() -> (Logs, DefaultGuard) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
 }

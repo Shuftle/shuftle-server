@@ -10,7 +10,7 @@ mod turns;
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::{panic::AssertUnwindSafe, time::Duration};
+use std::{any::Any, panic::AssertUnwindSafe, time::Duration};
 
 use anyhow::Context;
 use auth::AuthLayer;
@@ -43,6 +43,7 @@ use tonic::{
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::error;
 use turns::play_overdue_turns;
 use valkey::{AnyTable, LoadError, Store};
 
@@ -231,7 +232,13 @@ where
     let working = async {
         loop {
             // A panic left to unwind would end the task, and the work with it.
-            AssertUnwindSafe(work()).catch_unwind().await.ok();
+            match AssertUnwindSafe(work()).catch_unwind().await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    error!(error = format!("{error:#}"), "background task failed");
+                }
+                Err(panic) => error!(error = panic_message(&*panic), "background task panicked"),
+            }
             sleep(RETRY_PAUSE).await;
         }
     };
@@ -241,8 +248,18 @@ where
     }
 }
 
+/// What the panic carrying `payload` said.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+
 /// The gRPC status for `error`, a failure the caller can do nothing about.
-fn internal_status(_error: anyhow::Error) -> Status {
+fn internal_status(error: anyhow::Error) -> Status {
+    error!(error = format!("{error:#}"), "internal error");
     Status::internal("internal server error")
 }
 
@@ -326,5 +343,52 @@ mod tests {
         shutdown.cancel();
         working.await?;
         Ok(())
+    }
+
+    /// Runs `work` in the background until it has logged an error holding `cause`.
+    async fn ensure_logged<F>(
+        work: impl Fn() -> F + Send + Sync + 'static,
+        cause: &str,
+    ) -> anyhow::Result<()>
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let (logs, _guard) = ::test_utils::capture_logs();
+        let shutdown = CancellationToken::new();
+        let working = tokio::spawn(until_shutdown(shutdown.clone(), work));
+
+        let logged = timeout(RERUN_GUARD, async {
+            while !logs
+                .text()?
+                .lines()
+                .any(|line| line.contains(r#""level":"ERROR""#) && line.contains(cause))
+            {
+                sleep(RETRY_PAUSE).await;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+
+        shutdown.cancel();
+        working.await?;
+        logged.with_context(|| format!("no error with {cause:?} was logged"))?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_fails_is_logged_with_its_cause() -> anyhow::Result<()> {
+        ensure_logged(
+            || async { Err(anyhow::anyhow!("the root cause").context("the work")) },
+            "the root cause",
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_panics_is_logged_with_its_message() -> anyhow::Result<()> {
+        ensure_logged(
+            || async { resume_unwind(Box::new("a bug in the work")) },
+            "a bug in the work",
+        )
+        .await
     }
 }

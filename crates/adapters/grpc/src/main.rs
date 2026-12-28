@@ -9,6 +9,7 @@ use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
+use tracing::info;
 
 /// The Shuftle multiplayer server.
 #[derive(Parser)]
@@ -20,6 +21,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().json().init();
     let args = Args::parse();
     let path = args.config.display();
     let config: Config = fs::read_to_string(&args.config)
@@ -38,5 +40,8 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let store = valkey::Store::connect(&config.valkey.url).await?;
-    grpc::serve(listener, config.cors, config.auth, store, shutdown).await
+    info!(address = %config.listen, "serving");
+    grpc::serve(listener, config.cors, config.auth, store, shutdown).await?;
+    info!("stopped");
+    Ok(())
 }
