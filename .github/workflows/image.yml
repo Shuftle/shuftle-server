@@ -1,4 +1,4 @@
-# Catches broken packaging before merge. CI publishes the image from main.
+# Catches broken packaging before merge. Publishing is in publish.yml.
 name: Image
 
 on:

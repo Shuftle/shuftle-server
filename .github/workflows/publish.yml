@@ -1,0 +1,43 @@
+# Publishes the image of each commit on main that passes CI.
+name: Publish
+
+on:
+  workflow_run:
+    workflows: [Rust CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Publish the image
+    # A fork can name its branch main, so only runs started by a push count.
+    if: >-
+      github.repository_owner == 'shuftle'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion == 'success'
+    # The servers are Arm.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit CI passed, which main may have moved past.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          submodules: true
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+      - name: Build
+        run: nix build .#image
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(nix eval --raw .#image.imageTag)
+          skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
+          echo "$TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy docker-archive:result "docker://ghcr.io/shuftle/shuftle-server:$tag"

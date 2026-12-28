@@ -16,6 +16,7 @@
       rust-overlay,
       flake-utils,
       crane,
+      self,
       ...
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -51,7 +52,8 @@
         server = craneLib.buildPackage (args // { cargoArtifacts = craneLib.buildDepsOnly args; });
         image = pkgs.dockerTools.buildLayeredImage {
           name = "shuftle-server";
-          tag = "latest";
+          # The commit time comes first, so the newest tag sorts last.
+          tag = "main-${self.lastModifiedDate}-${self.shortRev or self.dirtyShortRev}";
           # Root certificates, to reach the login server over HTTPS.
           contents = [ pkgs.cacert ];
           config = {

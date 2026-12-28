@@ -36,7 +36,8 @@ To run from source:
 cargo run --bin shuftle-server -- --config config.toml
 ```
 
-To run the published image, which is for Arm Linux only, pick the tag of the version you want:
+To run the published image, which is for Arm Linux only, pick a tag. It reads
+`main-<commit time>-<commit>`, so the newest sorts last:
 
 ```sh
 docker run --network host -v ./config.toml:/config.toml:ro \
