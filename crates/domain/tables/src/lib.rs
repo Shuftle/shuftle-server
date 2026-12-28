@@ -102,6 +102,21 @@ impl<G: Game> Table<G> {
         })
     }
 
+    /// Starts the game at `table`, drawing from `rng` every chance outcome it waits for before the
+    /// first move, such as the first deal.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an outcome could not be drawn.
+    pub fn deal(table: NewTable<G>, rng: &mut impl Rng) -> anyhow::Result<Self> {
+        let mut session = Session::new(table.config);
+        draw_chances(&mut session, rng)?;
+        Ok(Self {
+            seats: table.seats,
+            session,
+        })
+    }
+
     /// The game at `table` after `steps`, the steps taken since it was created.
     ///
     /// # Errors
@@ -205,16 +220,22 @@ impl<G: Game> Table<G> {
                 )),
                 error => ActError::Refused(error),
             })?;
-        while matches!(self.session.status(), Status::Chance) {
-            self.session.resolve_chance(rng).map_err(|error| {
-                ActError::Internal(anyhow!(
-                    "the game waits for a chance outcome, so drawing one should succeed, but \
-                     {error}. This is a bug."
-                ))
-            })?;
-        }
+        draw_chances(&mut self.session, rng).map_err(ActError::Internal)?;
         Ok(Acted::Taken(self.log()[before..].to_vec()))
     }
+}
+
+/// Draws from `rng` every chance outcome `session` waits for.
+fn draw_chances<G: Game>(session: &mut Session<G>, rng: &mut impl Rng) -> anyhow::Result<()> {
+    while matches!(session.status(), Status::Chance) {
+        session.resolve_chance(rng).map_err(|error| {
+            anyhow!(
+                "the game waits for a chance outcome, so drawing one should succeed, but {error}. \
+                 This is a bug."
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// What a move did to the table.

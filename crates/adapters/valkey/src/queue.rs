@@ -6,24 +6,51 @@ use anyhow::{Context, anyhow};
 use identity::PlayerId;
 use prost::Message;
 use proto::shuftle::table::v1alpha1 as wire;
-use redis::{Script, aio::ConnectionManager};
+use redis::{
+    Script, ScriptInvocation,
+    aio::{ConnectionLike, ConnectionManager},
+};
 use thiserror::Error;
 
-use redis::{
-    AsyncCommands,
-    aio::MultiplexedConnection,
-    streams::{StreamRangeReply, StreamReadOptions, StreamReadReply},
+use redis::AsyncCommands;
+use shuftlib::{
+    rand::{
+        SeedableRng,
+        rngs::{StdRng, SysRng},
+        seq::SliceRandom,
+    },
+    tressette::Seat,
 };
-use shuftlib::tressette::Seat;
 use uuid::Uuid;
 
 use crate::{
-    ACCEPTED, CHANGE_FIELD, DECLINED, NO_ENTRY, PLAYER_ENTRIES, Store, changes_key, offer_key,
-    offer_record_key, offer_rules_key, queue_key, watch_key,
+    ACCEPTED, CHANGE_FIELD, DEADLINES_KEY, DECLINED, PLAYER_ENTRIES, READY_CHANGES_KEY, READY_KEY,
+    Store, changes_key, line_key, line_key_of,
+    notes::{NOTE_ENTRIES, NoteFollower},
+    offer_key, offer_record_key, offer_rules_key, offer_seats_key, queue_key, tressette_seat_name,
+    watch_key,
 };
 
 /// How many players a match takes: one per seat.
 pub const MATCH_PLAYERS: usize = Seat::ALL.len();
+
+/// How long the players offered a match have to accept it.
+const TIME_TO_ANSWER: Duration = Duration::from_secs(20);
+
+/// The microseconds left until the deadline of the offer `ARGV[1]`, negative once past it, or
+/// nothing without one. `KEYS`: deadlines.
+static TIME_LEFT: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+        local deadline = redis.call('ZSCORE', KEYS[1], ARGV[1])
+        if not deadline then
+            return false
+        end
+        local now = redis.call('TIME')
+        return deadline - (now[1] * 1000000 + now[2])
+        ",
+    )
+});
 
 /// How long, in seconds, an offer stays in Valkey.
 const OFFER_TTL_SECONDS: i64 = 10 * 60;
@@ -33,9 +60,6 @@ const LINES_KEY: &str = "lines";
 
 /// The key of the stream announcing that a line has changed. Only an entry's arrival matters.
 const LINE_CHANGES_KEY: &str = "lines:changes";
-
-/// How many entries the line changes stream keeps: one is enough to wake those waiting.
-const LINE_ENTRIES: usize = 1;
 
 /// What a player's score in a line grows by while offered a match, putting them behind every player
 /// still waiting without losing their place. A score is when the player joined, in microseconds
@@ -71,26 +95,27 @@ static ENQUEUE: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
-/// Marks the players `ARGV[7..]` in the line `KEYS[1]` with `ARGV[6]` and offers them the match
-/// `ARGV[2]`, if they are still the first waiting in line and all still queued for the config
+/// Marks the players from `ARGV[8]` on in the line `KEYS[1]` with `ARGV[6]` and offers them the
+/// match `ARGV[2]`, if they are still the first waiting in line and all still queued for the config
 /// `ARGV[1]`. Those who are not queued for it anymore are dropped from the line. `KEYS`: line, then
 /// each player's queue, then each one's offer, then each one's changes, then the offer's record,
-/// holding each player's answer, then the offer's rules. `ARGV`: config, offer, seconds the offer
-/// lasts, entries a changes stream keeps, change field, mark, players.
+/// holding each player's answer, then the offer's rules and seats, then the deadlines. `ARGV`:
+/// config, offer, seconds the offer lasts, entries a changes stream keeps, change field, mark,
+/// microseconds to answer in, players, then their seats in the same order.
 static CLAIM: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-        local players = #ARGV - 6
+        local players = (#ARGV - 7) / 2
         local first = redis.call('ZRANGE', KEYS[1], '-inf', '(' .. ARGV[6], 'BYSCORE', 'LIMIT', 0, players)
         for i = 1, players do
-            if first[i] ~= ARGV[6 + i] then
+            if first[i] ~= ARGV[7 + i] then
                 return 'again'
             end
         end
         local gone = {}
         for i = 1, players do
             if redis.call('GET', KEYS[1 + i]) ~= ARGV[1] then
-                gone[#gone + 1] = ARGV[6 + i]
+                gone[#gone + 1] = ARGV[7 + i]
             end
         end
         if #gone > 0 then
@@ -98,27 +123,52 @@ static CLAIM: LazyLock<Script> = LazyLock::new(|| {
             return 'again'
         end
         for i = 1, players do
-            redis.call('ZINCRBY', KEYS[1], ARGV[6], ARGV[6 + i])
+            redis.call('ZINCRBY', KEYS[1], ARGV[6], ARGV[7 + i])
             redis.call('SET', KEYS[1 + players + i], ARGV[2], 'EX', ARGV[3])
-            redis.call('HSET', KEYS[2 + 3 * players], ARGV[6 + i], '')
+            redis.call('HSET', KEYS[2 + 3 * players], ARGV[7 + i], '')
+            redis.call('HSET', KEYS[4 + 3 * players], ARGV[7 + i], ARGV[7 + players + i])
             local changes = KEYS[1 + 2 * players + i]
             redis.call('XADD', changes, 'NOMKSTREAM', 'MAXLEN', ARGV[4], '*', ARGV[5], 'offer')
         end
         redis.call('EXPIRE', KEYS[2 + 3 * players], ARGV[3])
+        redis.call('EXPIRE', KEYS[4 + 3 * players], ARGV[3])
         redis.call('SET', KEYS[3 + 3 * players], ARGV[1], 'EX', ARGV[3])
+        local now = redis.call('TIME')
+        redis.call('ZADD', KEYS[5 + 3 * players], now[1] * 1000000 + now[2] + ARGV[7], ARGV[2])
         return 'claimed'
         ",
     )
 });
 
-/// Records that the player `ARGV[1]` answered `ARGV[2]` to the offer and tells every player offered
-/// it, unless the player is not one of them or someone has declined.
-/// `KEYS`: the offer's record, then each player's changes. `ARGV`: player, answer, entries a
-/// changes stream keeps, change field, the answer that closes an offer.
-static ANSWER: LazyLock<Script> = LazyLock::new(|| {
-    Script::new(
+/// The Lua function telling whether the time to answer the offer `offer` has run out.
+macro_rules! overdue_function {
+    () => {
         r"
-        if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
+        local function overdue(deadlines, offer)
+            local deadline = redis.call('ZSCORE', deadlines, offer)
+            if not deadline then
+                return false
+            end
+            local now = redis.call('TIME')
+            return tonumber(deadline) <= now[1] * 1000000 + now[2]
+        end
+        "
+    };
+}
+
+/// Records that the player `ARGV[1]` answered `ARGV[2]` to the offer and tells every player offered
+/// it, unless the player is not one of them, the time to answer has run out or someone has
+/// declined. The answer by which all have
+/// accepted lists the offer `ARGV[6]` as ready to start. `KEYS`: the offer's record, the ready
+/// offers, the stream announcing them, the deadlines, then each player's changes. `ARGV`: player, answer, entries
+/// a changes stream keeps, change field, the answer that closes an offer, offer, the answer that
+/// accepts it, entries the stream of ready offers keeps.
+static ANSWER: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(concat!(
+        overdue_function!(),
+        r"
+        local mine = redis.call('HGET', KEYS[1], ARGV[1])
+        if not mine or overdue(KEYS[4], ARGV[6]) then
             return 'closed'
         end
         for _, answer in ipairs(redis.call('HVALS', KEYS[1])) do
@@ -127,23 +177,94 @@ static ANSWER: LazyLock<Script> = LazyLock::new(|| {
             end
         end
         redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-        for i = 2, #KEYS do
+        for i = 5, #KEYS do
             redis.call('XADD', KEYS[i], 'NOMKSTREAM', 'MAXLEN', ARGV[3], '*', ARGV[4], 'offer')
         end
+        -- Accepting again lists nothing: the game may have started and ended already.
+        if mine == ARGV[7] then
+            return 'answered'
+        end
+        for _, answer in ipairs(redis.call('HVALS', KEYS[1])) do
+            if answer ~= ARGV[7] then
+                return 'answered'
+            end
+        end
+        redis.call('ZREM', KEYS[4], ARGV[6])
+        redis.call('SADD', KEYS[2], ARGV[6])
+        redis.call('XADD', KEYS[3], 'MAXLEN', ARGV[8], '*', ARGV[4], 'ready')
         return 'answered'
-        ",
-    )
+        "
+    ))
 });
 
-/// Has the player `ARGV[1]` decline the offer `ARGV[2]`, unless not one of its players or someone
-/// else has declined. Declining again changes nothing. The decliner leaves the queue and the line,
-/// and the others go back to their places. Given a watch in `ARGV[8]`, does nothing unless it is
-/// still the player's. `KEYS`: the offer's record, the line, line changes, the decliner's queue and
-/// watch, then each player's offer, then each one's changes. `ARGV`: player, offer, answer, entries
-/// a changes stream keeps, change field, mark, entries the line changes stream keeps, watch,
-/// players.
+/// The Lua function ending the offer `offer` for its `players`: those still in the queue go back to
+/// their places in `line`, except those no longer watching, who leave it. Their ids follow
+/// `ARGV[args]`. Their offers, then changes, watches and queues follow `KEYS[keys]`.
+macro_rules! release_function {
+    () => {
+        r"
+        local function release(keys, args, players, offer, line, entries, field, mark)
+            for i = 1, players do
+                local player = ARGV[args + i]
+                if redis.call('GET', KEYS[keys + i]) == offer then
+                    redis.call('DEL', KEYS[keys + i])
+                    local score = redis.call('ZSCORE', line, player)
+                    if score and tonumber(score) >= tonumber(mark) then
+                        redis.call('ZINCRBY', line, -mark, player)
+                    end
+                end
+                if redis.call('EXISTS', KEYS[keys + 2 * players + i]) == 0 then
+                    redis.call('DEL', KEYS[keys + 3 * players + i])
+                    redis.call('ZREM', line, player)
+                end
+                local changes = KEYS[keys + players + i]
+                redis.call('XADD', changes, 'NOMKSTREAM', 'MAXLEN', entries, '*', field, 'offer')
+            end
+        end
+        "
+    };
+}
+
+/// Ends the offer `ARGV[1]`, whose time to answer has run out: the players who have not answered
+/// `ARGV[2]` count as answering `ARGV[3]` and leave the queue and the line. `KEYS`: the offer's
+/// record, the line, line changes, deadlines, then each player's offer, then each one's changes,
+/// watch and queue. `ARGV`: offer, the accepting answer, the declining one, entries a changes
+/// stream keeps, change field, mark, entries the line changes stream keeps, players.
+static TIME_OUT: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(concat!(
+        release_function!(),
+        r"
+        -- Another server may have ended it already.
+        if redis.call('ZREM', KEYS[4], ARGV[1]) == 0 then
+            return
+        end
+        local players = #ARGV - 7
+        for i = 1, players do
+            local player = ARGV[7 + i]
+            if redis.call('HGET', KEYS[1], player) ~= ARGV[2] then
+                redis.call('HSET', KEYS[1], player, ARGV[3])
+                redis.call('DEL', KEYS[4 + 3 * players + i])
+                redis.call('ZREM', KEYS[2], player)
+            end
+        end
+        release(4, 7, players, ARGV[1], KEYS[2], ARGV[4], ARGV[5], ARGV[6])
+        redis.call('XADD', KEYS[3], 'MAXLEN', ARGV[7], '*', ARGV[5], 'line')
+        "
+    ))
+});
+
+/// Has the player `ARGV[1]` decline the offer `ARGV[2]`, unless not one of its players, the time to
+/// answer has run out, someone else has declined or the player has accepted, which binds them. Declining again changes nothing.
+/// The decliner leaves the queue and the line, and the others go back to their places, except those
+/// no longer watching, who leave too. Given a watch in `ARGV[8]`, does nothing unless it is still
+/// the player's, and forgets it if they have accepted. `KEYS`: the offer's record, the line, line
+/// changes, the decliner's queue and watch, then each player's offer, then each one's changes,
+/// watch and queue, then the deadlines. `ARGV`: player, offer, answer, entries a changes stream keeps, change field,
+/// mark, entries the line changes stream keeps, watch, the answer that binds a player, players.
 static DECLINE: LazyLock<Script> = LazyLock::new(|| {
-    Script::new(
+    Script::new(concat!(
+        release_function!(),
+        overdue_function!(),
         r"
         if ARGV[8] ~= '' and redis.call('GET', KEYS[5]) ~= ARGV[8] then
             return 'answered'
@@ -151,6 +272,9 @@ static DECLINE: LazyLock<Script> = LazyLock::new(|| {
         local mine = redis.call('HGET', KEYS[1], ARGV[1])
         if not mine then
             return 'closed'
+        end
+        if overdue(KEYS[#KEYS], ARGV[2]) then
+            return 'overdue'
         end
         if mine == ARGV[3] then
             return 'answered'
@@ -160,26 +284,21 @@ static DECLINE: LazyLock<Script> = LazyLock::new(|| {
                 return 'closed'
             end
         end
+        if mine == ARGV[9] then
+            if ARGV[8] ~= '' then
+                redis.call('DEL', KEYS[5])
+            end
+            return 'accepted'
+        end
         redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+        redis.call('ZREM', KEYS[#KEYS], ARGV[2])
         redis.call('DEL', KEYS[4])
         redis.call('ZREM', KEYS[2], ARGV[1])
-        local players = #ARGV - 8
-        for i = 1, players do
-            local player = ARGV[8 + i]
-            if redis.call('GET', KEYS[5 + i]) == ARGV[2] then
-                redis.call('DEL', KEYS[5 + i])
-                local score = redis.call('ZSCORE', KEYS[2], player)
-                if score and tonumber(score) >= tonumber(ARGV[6]) then
-                    redis.call('ZINCRBY', KEYS[2], -ARGV[6], player)
-                end
-            end
-            local changes = KEYS[5 + players + i]
-            redis.call('XADD', changes, 'NOMKSTREAM', 'MAXLEN', ARGV[4], '*', ARGV[5], 'offer')
-        end
+        release(5, 9, #ARGV - 9, ARGV[2], KEYS[2], ARGV[4], ARGV[5], ARGV[6])
         redis.call('XADD', KEYS[3], 'MAXLEN', ARGV[7], '*', ARGV[5], 'line')
         return 'answered'
-        ",
-    )
+        "
+    ))
 });
 
 /// Takes a player out of the queue, unless offered a match, which has to be declined instead: then
@@ -244,7 +363,7 @@ impl Store {
             .arg(PLAYER_ENTRIES)
             .arg(CHANGE_FIELD)
             .arg(player.to_string())
-            .arg(LINE_ENTRIES)
+            .arg(NOTE_ENTRIES)
             .invoke_async(&mut connection)
             .await
             .with_context(|| format!("queuing player {player}"))
@@ -263,8 +382,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns the error that kept Valkey from answering.
-    pub async fn leave_queue(&self, player: PlayerId) -> anyhow::Result<()> {
+    /// Returns [`LeaveError::Accepted`] when the player has accepted a match, and
+    /// [`LeaveError::Internal`] when Valkey fails.
+    pub async fn leave_queue(&self, player: PlayerId) -> Result<(), LeaveError> {
         let mut connection = self.connection.clone();
         // Another turn follows an offer that closed on its own, which no longer points at the player.
         loop {
@@ -276,14 +396,16 @@ impl Store {
                 .arg(CHANGE_FIELD)
                 .invoke_async(&mut connection)
                 .await
-                .with_context(|| format!("taking player {player} out of the queue"))?;
+                .with_context(|| format!("taking player {player} out of the queue"))
+                .map_err(LeaveError::Internal)?;
             let Some(offer) = offer else {
                 return Ok(());
             };
             match self.decline_offer(player, &offer).await {
                 Ok(()) => return Ok(()),
                 Err(AnswerError::Closed) => {}
-                Err(AnswerError::Internal(error)) => return Err(error),
+                Err(AnswerError::Accepted) => return Err(LeaveError::Accepted),
+                Err(AnswerError::Internal(error)) => return Err(LeaveError::Internal(error)),
             }
         }
     }
@@ -335,7 +457,11 @@ impl Store {
                 .arg(OFFER_TTL_SECONDS)
                 .arg(PLAYER_ENTRIES)
                 .arg(CHANGE_FIELD)
-                .arg(OFFERED_MARK);
+                .arg(OFFERED_MARK)
+                .arg(
+                    u64::try_from(TIME_TO_ANSWER.as_micros())
+                        .context("the time to answer should fit a u64. This is a bug.")?,
+                );
             for &player in &players {
                 claim.key(queue_key(player)).arg(player.to_string());
             }
@@ -347,6 +473,13 @@ impl Store {
             }
             claim.key(offer_record_key(&offer));
             claim.key(offer_rules_key(&offer));
+            claim.key(offer_seats_key(&offer));
+            claim.key(DEADLINES_KEY);
+            let mut seats = Seat::ALL;
+            seats.shuffle(&mut StdRng::try_from_rng(&mut SysRng).context("seeding the seats")?);
+            for seat in seats {
+                claim.arg(tressette_seat_name(seat));
+            }
             let outcome: String = claim
                 .invoke_async(&mut connection)
                 .await
@@ -359,6 +492,32 @@ impl Store {
                         "claiming a match should not answer {outcome:?}. This is a bug."
                     ));
                 }
+            }
+        }
+    }
+
+    /// Closes every offer whose time to answer has run out, then returns how long until the next
+    /// one can, counting those made meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering.
+    pub async fn close_overdue_offers(&self) -> anyhow::Result<Duration> {
+        let mut connection = self.connection.clone();
+        // Each turn ends the offer with the earliest deadline, until that one is still to come.
+        loop {
+            let earliest: Vec<String> = connection
+                .zrange(DEADLINES_KEY, 0, 0)
+                .await
+                .context("reading the offer to time out first")?;
+            let Some(offer) = earliest.first() else {
+                // No offer made from now on can run out sooner.
+                return Ok(TIME_TO_ANSWER);
+            };
+            match time_left(&mut connection, offer).await? {
+                Some(Duration::ZERO) => time_out(&mut connection, offer).await?,
+                Some(left) => return Ok(left),
+                None => {}
             }
         }
     }
@@ -380,11 +539,17 @@ impl Store {
         let mut answer = ANSWER.prepare_invoke();
         answer
             .key(record)
+            .key(READY_KEY)
+            .key(READY_CHANGES_KEY)
+            .key(DEADLINES_KEY)
             .arg(player.to_string())
             .arg(ACCEPTED)
             .arg(PLAYER_ENTRIES)
             .arg(CHANGE_FIELD)
-            .arg(DECLINED);
+            .arg(DECLINED)
+            .arg(offer)
+            .arg(ACCEPTED)
+            .arg(NOTE_ENTRIES);
         for player in players {
             answer.key(changes_key(player));
         }
@@ -401,8 +566,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`AnswerError::Closed`] when the player has no open offer with that id, and
-    /// [`AnswerError::Internal`] when Valkey fails.
+    /// Returns [`AnswerError::Closed`] when the player has no open offer with that id,
+    /// [`AnswerError::Accepted`] when the player has accepted it, and [`AnswerError::Internal`]
+    /// when Valkey fails.
     pub async fn decline_offer(&self, player: PlayerId, offer: &str) -> Result<(), AnswerError> {
         decline(&mut self.connection.clone(), player, offer, None).await
     }
@@ -417,32 +583,15 @@ impl Store {
     /// Returns the error that kept the connection from opening or Valkey from answering, or why
     /// Valkey cannot block for `block`.
     pub async fn line_follower(&self, block: Duration) -> anyhow::Result<LineFollower> {
-        let (mut connection, block_ms) = self.blocking_connection("lines", block).await?;
-        // Read before the lines are: a change in between then ends the first wait.
-        let latest: StreamRangeReply = connection
-            .xrevrange_count(LINE_CHANGES_KEY, "+", "-", LINE_ENTRIES)
+        NoteFollower::new(self, "lines", LINE_CHANGES_KEY, block)
             .await
-            .context("reading the last change to the lines")?;
-        let last_change = latest
-            .ids
-            .into_iter()
-            .next()
-            .map_or_else(|| NO_ENTRY.to_owned(), |entry| entry.id);
-        Ok(LineFollower {
-            connection,
-            block_ms,
-            last_change,
-        })
+            .map(|notes| LineFollower { notes })
     }
 }
 
 /// A connection waiting for changes to the lines.
 pub struct LineFollower {
-    connection: MultiplexedConnection,
-    /// How long each read blocks, in milliseconds.
-    block_ms: usize,
-    /// The id of the last line change read.
-    last_change: String,
+    notes: NoteFollower,
 }
 
 impl LineFollower {
@@ -453,6 +602,7 @@ impl LineFollower {
     /// Returns the error that kept Valkey from answering, or why a line's rules cannot be read.
     pub async fn lines(&mut self) -> anyhow::Result<Vec<wire::Config>> {
         let lines: Vec<Vec<u8>> = self
+            .notes
             .connection
             .smembers(LINES_KEY)
             .await
@@ -473,21 +623,7 @@ impl LineFollower {
     ///
     /// Returns the error that kept Valkey from answering.
     pub async fn wait(&mut self) -> anyhow::Result<()> {
-        let options = StreamReadOptions::default().block(self.block_ms);
-        loop {
-            let reply: Option<StreamReadReply> = self
-                .connection
-                .xread_options(&[LINE_CHANGES_KEY], &[&self.last_change], &options)
-                .await
-                .context("waiting for a change to the lines")?;
-            let latest = reply
-                .and_then(|reply| reply.keys.into_iter().next())
-                .and_then(|stream| stream.ids.into_iter().next_back());
-            if let Some(entry) = latest {
-                self.last_change = entry.id;
-                return Ok(());
-            }
-        }
+        self.notes.wait().await
     }
 }
 
@@ -498,14 +634,79 @@ pub struct Offer {
     pub players: Vec<PlayerId>,
 }
 
-/// The key of the line for the game and rules `config`: its players, scored by when they joined.
-fn line_key(config: &wire::Config) -> Vec<u8> {
-    line_key_of(&config.encode_to_vec())
+/// Ends the offer `offer`, whose time to answer has run out.
+async fn time_out(connection: &mut ConnectionManager, offer: &str) -> anyhow::Result<()> {
+    let (players, rules) = offer_players(connection, offer).await?;
+    // An offer that is gone leaves only its deadline behind.
+    let Some(rules) = rules else {
+        return connection
+            .zrem(DEADLINES_KEY, offer)
+            .await
+            .with_context(|| format!("forgetting the deadline of the offer {offer}"));
+    };
+    let mut time_out = TIME_OUT.prepare_invoke();
+    time_out
+        .key(offer_record_key(offer))
+        .key(line_key_of(&rules))
+        .key(LINE_CHANGES_KEY)
+        .key(DEADLINES_KEY)
+        .arg(offer)
+        .arg(ACCEPTED)
+        .arg(DECLINED)
+        .arg(PLAYER_ENTRIES)
+        .arg(CHANGE_FIELD)
+        .arg(OFFERED_MARK)
+        .arg(NOTE_ENTRIES);
+    add_players(&mut time_out, &players);
+    time_out
+        .invoke_async(connection)
+        .await
+        .with_context(|| format!("timing out the offer {offer}"))
 }
 
-/// The key of the line for the encoded game and rules `rules`.
-fn line_key_of(rules: &[u8]) -> Vec<u8> {
-    [b"line:".as_slice(), rules].concat()
+/// The players of the offer `offer` and its rules, which an offer that is gone has not.
+async fn offer_players(
+    connection: &mut ConnectionManager,
+    offer: &str,
+) -> anyhow::Result<(Vec<String>, Option<Vec<u8>>)> {
+    redis::pipe()
+        .hkeys(offer_record_key(offer))
+        .get(offer_rules_key(offer))
+        .query_async(connection)
+        .await
+        .with_context(|| format!("reading the offer {offer}"))
+}
+
+/// Adds each of `players` to `script`: their ids, then the keys of their offers, changes, watches
+/// and queues.
+fn add_players(script: &mut ScriptInvocation<'_>, players: &[String]) {
+    for player in players {
+        script.key(offer_key(player)).arg(player);
+    }
+    for player in players {
+        script.key(changes_key(player));
+    }
+    for player in players {
+        script.key(watch_key(player));
+    }
+    for player in players {
+        script.key(queue_key(player));
+    }
+}
+
+/// How long the players offered the match `offer` still have to answer, if it awaits answers.
+pub(super) async fn time_left(
+    connection: &mut impl ConnectionLike,
+    offer: &str,
+) -> anyhow::Result<Option<Duration>> {
+    let left: Option<i64> = TIME_LEFT
+        .key(DEADLINES_KEY)
+        .arg(offer)
+        .invoke_async(connection)
+        .await
+        .with_context(|| format!("reading the time left to answer the offer {offer}"))?;
+    // A deadline already past leaves no time.
+    Ok(left.map(|left| Duration::from_micros(u64::try_from(left).unwrap_or_default())))
 }
 
 /// What the script answering the offer `offer` came to.
@@ -513,6 +714,7 @@ fn answer_outcome(offer: &str, outcome: &str) -> Result<(), AnswerError> {
     match outcome {
         "answered" => Ok(()),
         "closed" => Err(AnswerError::Closed),
+        "accepted" => Err(AnswerError::Accepted),
         _ => Err(AnswerError::Internal(anyhow!(
             "answering the offer {offer} should not give {outcome:?}. This is a bug."
         ))),
@@ -526,19 +728,14 @@ async fn decline(
     offer: &str,
     watch: Option<&str>,
 ) -> Result<(), AnswerError> {
-    let record = offer_record_key(offer);
-    let (players, rules): (Vec<String>, Option<Vec<u8>>) = redis::pipe()
-        .hkeys(&record)
-        .get(offer_rules_key(offer))
-        .query_async(connection)
+    let (players, rules) = offer_players(connection, offer)
         .await
-        .with_context(|| format!("reading the offer {offer}"))
         .map_err(AnswerError::Internal)?;
     // An offer that is gone has no rules.
     let rules = rules.ok_or(AnswerError::Closed)?;
     let mut decline = DECLINE.prepare_invoke();
     decline
-        .key(record)
+        .key(offer_record_key(offer))
         .key(line_key_of(&rules))
         .key(LINE_CHANGES_KEY)
         .key(queue_key(player))
@@ -549,19 +746,23 @@ async fn decline(
         .arg(PLAYER_ENTRIES)
         .arg(CHANGE_FIELD)
         .arg(OFFERED_MARK)
-        .arg(LINE_ENTRIES)
-        .arg(watch.unwrap_or_default());
-    for player in &players {
-        decline.key(offer_key(player)).arg(player);
-    }
-    for player in &players {
-        decline.key(changes_key(player));
-    }
+        .arg(NOTE_ENTRIES)
+        .arg(watch.unwrap_or_default())
+        .arg(ACCEPTED);
+    add_players(&mut decline, &players);
+    decline.key(DEADLINES_KEY);
     let outcome: String = decline
         .invoke_async(connection)
         .await
         .with_context(|| format!("declining the offer {offer} as player {player}"))
         .map_err(AnswerError::Internal)?;
+    // Declining alone would let the others who have not answered stay in line.
+    if outcome == "overdue" {
+        time_out(connection, offer)
+            .await
+            .map_err(AnswerError::Internal)?;
+        return Err(AnswerError::Closed);
+    }
     answer_outcome(offer, &outcome)
 }
 
@@ -586,6 +787,8 @@ pub(super) async fn end_watch(
         };
         match decline(connection, player, &offer, Some(watch)).await {
             Ok(()) | Err(AnswerError::Closed) => {}
+            // The player stays in the match, and their queue entry expires with their presence.
+            Err(AnswerError::Accepted) => return Ok(()),
             Err(AnswerError::Internal(error)) => return Err(error),
         }
     }
@@ -613,6 +816,21 @@ pub enum AnswerError {
     /// The player has no open offer with that id.
     #[error("no such open offer")]
     Closed,
+    /// The player has accepted the offer, which binds them.
+    #[error("the player has accepted the offer")]
+    Accepted,
+    /// Valkey failed.
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
+}
+
+/// Why a player could not leave the queue: one variant per thing the caller must do. Each carries
+/// the chain of causes.
+#[derive(Debug, Error)]
+pub enum LeaveError {
+    /// The player has accepted a match, which binds them.
+    #[error("the player has accepted a match")]
+    Accepted,
     /// Valkey failed.
     #[error("internal error")]
     Internal(#[source] anyhow::Error),

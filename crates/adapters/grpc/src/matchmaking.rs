@@ -1,7 +1,5 @@
 //! Matchmaking: players queue for a table.
 
-use std::time::Duration;
-
 use proto::shuftle::{
     matchmaking::v1alpha1::{
         AcceptMatchRequest, AcceptMatchResponse, DeclineMatchRequest, DeclineMatchResponse,
@@ -14,26 +12,24 @@ use shuftlib::tressette;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
-use valkey::{AnswerError, EnqueueError, Store};
+use valkey::{AnswerError, EnqueueError, LeaveError, Store};
 
-use crate::{FOLLOW_BLOCK, caller, internal_status, unfinished_game};
+use crate::{FOLLOW_BLOCK, caller, internal_status, unfinished_game, until_shutdown};
 
-/// How long matchmaking pauses after Valkey failed it, before trying again.
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
-
-/// Offers matches to the players in the lines of `store` as they fill, until `shutdown` is
 /// cancelled.
 pub async fn matchmake(store: Store, shutdown: CancellationToken) {
-    let offering = async {
-        loop {
-            // Returns only when Valkey fails: the lines are all checked again after the pause.
-            offer_as_lines_fill(&store).await.ok();
-            sleep(RETRY_PAUSE).await;
-        }
-    };
-    tokio::select! {
-        () = shutdown.cancelled() => {}
-        () = offering => {}
+    until_shutdown(shutdown, || offer_as_lines_fill(&store)).await;
+}
+
+/// Closes the offers of `store` as their time to answer runs out, until `shutdown` is cancelled.
+pub async fn time_out_offers(store: Store, shutdown: CancellationToken) {
+    until_shutdown(shutdown, || time_out_as_offers_run_out(&store)).await;
+}
+
+/// Closes the offers of `store` already overdue, then each as it becomes so.
+async fn time_out_as_offers_run_out(store: &Store) -> anyhow::Result<()> {
+    loop {
+        sleep(store.close_overdue_offers().await?).await;
     }
 }
 
@@ -97,7 +93,12 @@ impl MatchmakingService for Matchmaking {
         self.store
             .leave_queue(player)
             .await
-            .map_err(internal_status)?;
+            .map_err(|error| match error {
+                LeaveError::Accepted => Status::failed_precondition(
+                    "you accepted a match, so you can no longer leave the queue",
+                ),
+                LeaveError::Internal(error) => internal_status(error),
+            })?;
         Ok(Response::new(LeaveQueueResponse {}))
     }
 
@@ -139,6 +140,9 @@ fn proposal_id(proposal_id: Option<ProposalId>) -> Result<String, Status> {
 fn answer_status(error: AnswerError) -> Status {
     match error {
         AnswerError::Closed => Status::failed_precondition("this proposal is not open to you"),
+        AnswerError::Accepted => {
+            Status::failed_precondition("you accepted this proposal, so you cannot decline it")
+        }
         AnswerError::Internal(error) => internal_status(error),
     }
 }

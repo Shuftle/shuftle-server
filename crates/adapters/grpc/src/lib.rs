@@ -4,21 +4,23 @@ mod auth;
 pub mod config;
 mod gameflow;
 mod matchmaking;
+mod starter;
 mod table;
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::time::Duration;
+use std::{panic::AssertUnwindSafe, time::Duration};
 
 use anyhow::Context;
 use auth::AuthLayer;
 use config::{Auth, Cors};
 #[cfg(feature = "testing")]
 use fail_parallel::FailPointRegistry;
+use futures_util::FutureExt;
 use gameflow::Gameflows;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use identity::PlayerId;
-use matchmaking::{Matchmaking, matchmake};
+use matchmaking::{Matchmaking, matchmake, time_out_offers};
 use proto::{
     PROTOCOL_VERSION,
     shuftle::gameflow::v1alpha1::gameflow_service_server::GameflowServiceServer,
@@ -29,9 +31,10 @@ use proto::{
         version_service_server::{VersionService, VersionServiceServer},
     },
 };
+use starter::start_games;
 use table::Tables;
 use tables::TableId;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response, Status,
@@ -68,6 +71,9 @@ const FOLLOW_BLOCK: Duration = Duration::from_secs(10);
 
 /// How many messages wait for a stream's reader before the server waits too.
 const SUBSCRIBER_BUFFER: usize = 16;
+
+/// How long background work pauses after Valkey failed it, before trying again.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Serves every service on `listener`, over gRPC and gRPC-Web to the browser pages `cors` allows,
 /// until `shutdown` completes, keeping live state in `store`. Calls outside the public services
@@ -132,6 +138,8 @@ async fn serve_tables(
         }
     };
     let matchmaking = matchmake(tables.store.clone(), stopping.clone());
+    let starting = start_games(tables.store.clone(), stopping.clone());
+    let timing_out = time_out_offers(tables.store.clone(), stopping.clone());
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -155,8 +163,10 @@ async fn serve_tables(
     );
     // TCP_NODELAY as tonic enables it by default; its builder setting skips a listener passed in.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-    // Stops with the server's shutdown.
+    // All stop with the server's shutdown.
     tokio::spawn(matchmaking);
+    tokio::spawn(starting);
+    tokio::spawn(timing_out);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
@@ -208,6 +218,25 @@ impl VersionService for Version {
     }
 }
 
+/// Runs `work`, which returns only when Valkey fails, again after each failure or panic and a
+/// pause, until `shutdown` is cancelled.
+async fn until_shutdown<F>(shutdown: CancellationToken, work: impl Fn() -> F)
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let working = async {
+        loop {
+            // A panic left to unwind would end the task, and the work with it.
+            AssertUnwindSafe(work()).catch_unwind().await.ok();
+            sleep(RETRY_PAUSE).await;
+        }
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = working => {}
+    }
+}
+
 /// The gRPC status for `error`, a failure the caller can do nothing about.
 fn internal_status(_error: anyhow::Error) -> Status {
     Status::internal("internal server error")
@@ -252,4 +281,46 @@ fn step_no(steps: usize) -> Result<u64, Status> {
 pub mod test_utils {
     /// In Act, after the table decided on the move and before the steps are saved.
     pub const ACT_BEFORE_SAVE: &str = "act-before-save";
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::resume_unwind;
+
+    use anyhow::{Context, ensure};
+    use tokio::{
+        sync::mpsc,
+        time::{Instant, timeout},
+    };
+
+    use super::*;
+
+    /// Longer than the pause before a retry: work that has not run again by then will not.
+    const RERUN_GUARD: Duration = Duration::from_mins(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_panics_runs_again_after_a_pause() -> anyhow::Result<()> {
+        let (runs, mut ran) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let working = tokio::spawn(until_shutdown(shutdown.clone(), move || {
+            let runs = runs.clone();
+            async move {
+                runs.send(Instant::now())?;
+                resume_unwind(Box::new("a bug in the work"))
+            }
+        }));
+
+        let first = timeout(RERUN_GUARD, ran.recv())
+            .await?
+            .context("the work never ran")?;
+        let second = timeout(RERUN_GUARD, ran.recv()).await?;
+
+        ensure!(
+            second.is_some_and(|at| at - first == RETRY_PAUSE),
+            "first run at {first:?}, second at {second:?}, expected {RETRY_PAUSE:?} apart"
+        );
+        shutdown.cancel();
+        working.await?;
+        Ok(())
+    }
 }

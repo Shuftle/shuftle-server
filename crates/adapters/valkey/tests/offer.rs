@@ -7,13 +7,15 @@ use identity::PlayerId;
 use proptest::prelude::*;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
 use shuftlib::tressette;
-use test_utils::{block_on, empty_test_store, empty_test_stores, is_waiting, test_store};
+use test_utils::{
+    block_on, empty_test_store, empty_test_stores, is_waiting, set_time_to_answer, test_store,
+};
 use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
-use valkey::{EnqueueError, PlayerFollower, Standing, Store};
+use valkey::{AnswerError, EnqueueError, PlayerFollower, Standing, Store};
 
 /// How many players a match takes.
 const MATCH_PLAYERS: usize = 4;
@@ -282,6 +284,190 @@ async fn a_decline_frees_the_others_in_their_own_line() -> anyhow::Result<()> {
     ensure!(
         offered.as_ref() == Some(&expected),
         "got {offered:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+/// A match offered to four players new to the line for `config`, and its id.
+async fn offered(
+    store: &Store,
+    config: &wire::Config,
+) -> anyhow::Result<(Vec<(PlayerId, PlayerFollower)>, String)> {
+    let mut players = Vec::new();
+    for _ in 0..MATCH_PLAYERS {
+        players.push(join(store, config).await?);
+    }
+    store
+        .offer_match(config)
+        .await?
+        .context("no match was offered")?;
+    let (_, follower) = players.first_mut().context("a first player")?;
+    let Standing::Current {
+        offer: Some(offer), ..
+    } = follower.standing().await?
+    else {
+        bail!("the first player should have been offered a match");
+    };
+    Ok((players, offer.id))
+}
+
+/// Whether each player is queued, and whether it is offered a match.
+async fn standings(
+    players: &mut [(PlayerId, PlayerFollower)],
+) -> anyhow::Result<Vec<(bool, bool)>> {
+    let mut standings = Vec::new();
+    for (_, follower) in players {
+        let Standing::Current { queued, offer } = follower.standing().await? else {
+            bail!("no newer follower took over");
+        };
+        standings.push((queued.is_some(), offer.is_some()));
+    }
+    Ok(standings)
+}
+
+#[tokio::test]
+async fn an_unanswered_offer_keeps_only_those_who_accepted_in_line() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let config = wire::Config::default();
+    let (mut players, offer) = offered(&store, &config).await?;
+    let accepter = players.first().context("a first player")?.0;
+    store.accept_offer(accepter, &offer).await?;
+    set_time_to_answer(&offer, Duration::ZERO).await?;
+
+    store.close_overdue_offers().await?;
+
+    let standings = standings(&mut players).await?;
+    ensure!(
+        standings
+            == [
+                (true, false),
+                (false, false),
+                (false, false),
+                (false, false)
+            ],
+        "got {standings:?}, expected only the first player queued, and no offer"
+    );
+    let mut expected = vec![accepter];
+    let mut newcomers = Vec::new();
+    while expected.len() < MATCH_PLAYERS {
+        let (newcomer, follower) = join(&store, &config).await?;
+        expected.push(newcomer);
+        newcomers.push(follower);
+    }
+    let next = store.offer_match(&config).await?.map(|offer| offer.players);
+    ensure!(
+        next.as_ref() == Some(&expected),
+        "got {next:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_offer_stays_open_until_its_time_to_answer_ends() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let (mut players, _) = offered(&store, &wire::Config::default()).await?;
+
+    store.close_overdue_offers().await?;
+
+    let standings = standings(&mut players).await?;
+    ensure!(
+        standings == [(true, true); MATCH_PLAYERS],
+        "got {standings:?}, expected all four still offered the match"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_declined_offer_does_not_time_out() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let (mut players, offer) = offered(&store, &wire::Config::default()).await?;
+    let decliner = players.first().context("a first player")?.0;
+    store.decline_offer(decliner, &offer).await?;
+    set_time_to_answer(&offer, Duration::ZERO).await?;
+
+    store.close_overdue_offers().await?;
+
+    let standings = standings(&mut players).await?;
+    ensure!(
+        standings == [(false, false), (true, false), (true, false), (true, false)],
+        "got {standings:?}, expected the three others still queued"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_offer_accepted_by_all_does_not_time_out() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let (mut players, offer) = offered(&store, &wire::Config::default()).await?;
+    for &(player, _) in &players {
+        store.accept_offer(player, &offer).await?;
+    }
+    set_time_to_answer(&offer, Duration::ZERO).await?;
+
+    store.close_overdue_offers().await?;
+
+    let standings = standings(&mut players).await?;
+    ensure!(
+        standings == [(true, true); MATCH_PLAYERS],
+        "got {standings:?}, expected all four still in their match"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acceptance_after_the_time_to_answer_is_refused() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let (players, offer) = offered(&store, &wire::Config::default()).await?;
+    let late = players.first().context("a first player")?.0;
+    set_time_to_answer(&offer, Duration::ZERO).await?;
+
+    let answer = store.accept_offer(late, &offer).await;
+
+    ensure!(
+        matches!(answer, Err(AnswerError::Closed)),
+        "got {answer:?}, expected the offer closed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_decline_times_out_everyone_who_has_not_answered() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let (mut players, offer) = offered(&store, &wire::Config::default()).await?;
+    let late = players.first().context("a first player")?.0;
+    set_time_to_answer(&offer, Duration::ZERO).await?;
+
+    let answer = store.decline_offer(late, &offer).await;
+
+    ensure!(
+        matches!(answer, Err(AnswerError::Closed)),
+        "got {answer:?}, expected the offer closed"
+    );
+    let standings = standings(&mut players).await?;
+    ensure!(
+        standings == [(false, false); MATCH_PLAYERS],
+        "got {standings:?}, expected none of the four still queued"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_overdue_offers_tells_how_long_until_the_next_one_can_be() -> anyhow::Result<()> {
+    let store = test_store().await?;
+    let without_offers = store.close_overdue_offers().await?;
+    let (_players, offer) = offered(&store, &wire::Config::default()).await?;
+    let left = Duration::from_secs(5);
+    set_time_to_answer(&offer, left).await?;
+
+    let with_an_offer = store.close_overdue_offers().await?;
+
+    ensure!(
+        without_offers == Duration::from_secs(20),
+        "got {without_offers:?}, expected the whole time to answer"
+    );
+    ensure!(
+        with_an_offer > Duration::ZERO && with_an_offer <= left,
+        "got {with_an_offer:?}, expected at most {left:?}"
     );
     Ok(())
 }
