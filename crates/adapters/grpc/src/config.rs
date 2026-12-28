@@ -18,6 +18,8 @@ pub struct Config {
     pub auth: Auth,
     /// Where live state is kept.
     pub valkey: Valkey,
+    /// What the server reports about itself.
+    pub telemetry: Telemetry,
 }
 
 impl FromStr for Config {
@@ -25,6 +27,39 @@ impl FromStr for Config {
 
     fn from_str(toml: &str) -> Result<Self, Self::Err> {
         toml::from_str(toml)
+    }
+}
+
+/// What the server reports about itself.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telemetry {
+    /// Where the metrics page is served, apart from the calls.
+    pub metrics_listen: SocketAddr,
+    /// Where traces are sent.
+    pub traces: Traces,
+}
+
+/// Where traces are sent. Written as an address, or as `none` so that turning traces off is never
+/// an omission.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Traces {
+    /// Traces are not sent.
+    Off,
+    /// Traces are sent over OTLP to this address.
+    To(Url),
+}
+
+impl TryFrom<String> for Traces {
+    type Error = url::ParseError;
+
+    fn try_from(input: String) -> Result<Self, Self::Error> {
+        if input == "none" {
+            Ok(Self::Off)
+        } else {
+            Url::parse(&input).map(Self::To)
+        }
     }
 }
 

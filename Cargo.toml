@@ -55,6 +55,10 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http2", "tokio"] }
 # Observability.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
+opentelemetry = { version = "0.33", features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33", features = ["metrics"] }
+opentelemetry-prometheus = "0.33"
+prometheus = { version = "0.14", default-features = false }
 
 # Property tests.
 proptest = "1"

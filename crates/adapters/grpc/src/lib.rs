@@ -6,6 +6,7 @@ mod gameflow;
 mod matchmaking;
 mod starter;
 mod table;
+mod telemetry;
 mod turns;
 
 #[cfg(feature = "testing")]
@@ -35,6 +36,7 @@ use proto::{
 use starter::start_games;
 use table::Tables;
 use tables::TableId;
+use telemetry::Metrics;
 use tokio::{net::TcpListener, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -87,6 +89,7 @@ const RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// Returns the error that kept the server from starting or stopped it.
 pub async fn serve(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     store: Store,
@@ -98,7 +101,7 @@ pub async fn serve(
         #[cfg(feature = "testing")]
         failpoints: Arc::new(FailPointRegistry::new()),
     };
-    serve_tables(listener, cors, auth, tables, shutdown).await
+    serve_tables(listener, metrics_listener, cors, auth, tables, shutdown).await
 }
 
 /// Serves like [`serve`], pausing at the fail points configured in `failpoints`.
@@ -109,6 +112,7 @@ pub async fn serve(
 #[cfg(feature = "testing")]
 pub async fn serve_with_failpoints(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     store: Store,
@@ -120,12 +124,13 @@ pub async fn serve_with_failpoints(
         failpoints,
         shutdown: CancellationToken::new(),
     };
-    serve_tables(listener, cors, auth, tables, shutdown).await
+    serve_tables(listener, metrics_listener, cors, auth, tables, shutdown).await
 }
 
 /// Serves like [`serve`], answering table calls with `tables`.
 async fn serve_tables(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     tables: Tables,
@@ -144,10 +149,12 @@ async fn serve_tables(
     let starting = start_games(tables.store.clone(), stopping.clone());
     let timing_out = time_out_offers(tables.store.clone(), stopping.clone());
     let playing_late = play_overdue_turns(tables.store.clone(), stopping.clone());
+    let metrics = Metrics::new()?;
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
         .layer(GrpcWebLayer::new())
+        .layer(metrics.calls()?)
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
         .add_service(VersionServiceServer::new(Version))
         .add_service(MatchmakingServiceServer::new(Matchmaking {
@@ -155,7 +162,7 @@ async fn serve_tables(
         }))
         .add_service(GameflowServiceServer::new(Gameflows {
             store: tables.store.clone(),
-            shutdown: stopping,
+            shutdown: stopping.clone(),
         }))
         .add_service(TableServiceServer::new(tables));
     #[cfg(feature = "dev")]
@@ -165,6 +172,7 @@ async fn serve_tables(
             .build_v1()
             .context("building the reflection service")?,
     );
+    let metrics_page = metrics.serve_page(metrics_listener, stopping.clone());
     // TCP_NODELAY as tonic enables it by default; its builder setting skips a listener passed in.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     // All stop with the server's shutdown.
@@ -172,6 +180,7 @@ async fn serve_tables(
     tokio::spawn(starting);
     tokio::spawn(timing_out);
     tokio::spawn(playing_late);
+    tokio::spawn(metrics_page);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await

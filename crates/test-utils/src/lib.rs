@@ -23,7 +23,7 @@ use bytes::Bytes;
 use fail_parallel::FailPointRegistry;
 use grpc::config::{Auth, Cors, Valkey};
 use http_body::Body;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -74,7 +74,7 @@ pub async fn spawn_server() -> anyhow::Result<SocketAddr> {
 /// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
-    spawn(cors, keys.url().clone(), future::pending()).await
+    Ok(spawn(cors, keys.url().clone(), future::pending()).await?.0)
 }
 
 /// Starts the server on a free port of this machine, trusting the keys published at `jwks_url`,
@@ -84,14 +84,15 @@ pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
 ///
 /// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr> {
-    spawn(
+    let (address, _) = spawn(
         Cors {
             allowed_origins: Vec::new(),
         },
         jwks_url.clone(),
         future::pending(),
     )
-    .await
+    .await?;
+    Ok(address)
 }
 
 /// Starts the server on a free port of this machine, shutting down when `shutdown` completes, and
@@ -107,7 +108,7 @@ pub async fn spawn_server_until(
     let cors = Cors {
         allowed_origins: Vec::new(),
     };
-    spawn(cors, keys.url().clone(), shutdown).await
+    Ok(spawn(cors, keys.url().clone(), shutdown).await?.0)
 }
 
 /// Starts the server on a free port of this machine, pausing at the fail points configured in
@@ -124,6 +125,7 @@ pub async fn spawn_server_with_failpoints(
     let address = listener.local_addr()?;
     tokio::spawn(grpc::serve_with_failpoints(
         listener,
+        TcpListener::bind("127.0.0.1:0").await?,
         Cors {
             allowed_origins: Vec::new(),
         },
@@ -141,17 +143,20 @@ async fn spawn(
     cors: Cors,
     jwks_url: Url,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<SocketAddr> {
+) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    let metrics = TcpListener::bind("127.0.0.1:0").await?;
+    let metrics_address = metrics.local_addr()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(grpc::serve(
         listener,
+        metrics,
         cors,
         test_auth(jwks_url)?,
         test_store().await?,
         shutdown,
     ));
-    Ok(address)
+    Ok((address, metrics_address))
 }
 
 /// The configuration file naming the services `scripts/db.sh start` runs.
@@ -996,4 +1001,39 @@ pub fn capture_logs() -> (Logs, DefaultGuard) {
         .with_writer(move || writer.clone())
         .finish();
     (logs, tracing::subscriber::set_default(subscriber))
+}
+
+/// Starts a server like [`spawn_server`] and returns its address and the address of its metrics
+/// page.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_with_metrics() -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let cors = Cors {
+        allowed_origins: Vec::new(),
+    };
+    spawn(cors, keys.url().clone(), future::pending()).await
+}
+
+/// The metrics page at `address`.
+///
+/// # Errors
+///
+/// Returns the error that kept the page from being read.
+pub async fn scrape(address: SocketAddr) -> anyhow::Result<String> {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let page = client
+        .get(format!("http://{address}/metrics").parse()?)
+        .await?;
+    let status = page.status();
+    ensure!(
+        status == StatusCode::OK,
+        "the metrics page answered {status}"
+    );
+    Ok(String::from_utf8(
+        page.into_body().collect().await?.to_bytes().to_vec(),
+    )?)
 }

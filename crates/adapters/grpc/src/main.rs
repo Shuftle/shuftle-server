@@ -31,6 +31,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
+    let metrics_address = config.telemetry.metrics_listen;
+    let metrics_listener = TcpListener::bind(metrics_address)
+        .await
+        .with_context(|| format!("binding {metrics_address}"))?;
     let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
     let shutdown = async move {
@@ -41,7 +45,15 @@ async fn main() -> anyhow::Result<()> {
     };
     let store = valkey::Store::connect(&config.valkey.url).await?;
     info!(address = %config.listen, "serving");
-    grpc::serve(listener, config.cors, config.auth, store, shutdown).await?;
+    grpc::serve(
+        listener,
+        metrics_listener,
+        config.cors,
+        config.auth,
+        store,
+        shutdown,
+    )
+    .await?;
     info!("stopped");
     Ok(())
 }
