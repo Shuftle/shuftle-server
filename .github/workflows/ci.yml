@@ -98,3 +98,36 @@ jobs:
         run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
+  image:
+    name: Publish the image
+    needs: test
+    if: ${{ github.event_name == 'push' && github.repository_owner == 'shuftle' }}
+    # The servers are Arm.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The version counts the commits and looks for the release tag.
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+      - name: Build
+        run: nix build .#image
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(nix eval --raw .#server.version)
+          # A dev build of a released version sorts before it, so it takes the next patch.
+          if git rev-parse --quiet --verify "refs/tags/v$version" >/dev/null; then
+            version="${version%.*}.$((${version##*.} + 1))"
+          fi
+          tag="$version-dev.$(git rev-list --count HEAD)"
+          skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
+          echo "$TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy docker-archive:result "docker://ghcr.io/shuftle/shuftle-server:$tag"
