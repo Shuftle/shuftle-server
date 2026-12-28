@@ -37,6 +37,8 @@ use jsonwebtoken::{
         RSAKeyParameters, RSAKeyType,
     },
 };
+use opentelemetry::trace::TracerProvider;
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use pkcs8::PrivateKeyInfoRef;
 use proptest::{
     strategy::Strategy,
@@ -52,6 +54,7 @@ use shuftlib::{
 use tables::{NewTable, Table};
 use tokio::{net::TcpListener, runtime::Builder};
 use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::layer::SubscriberExt;
 use url::Url;
 use uuid::Uuid;
 use valkey::Store;
@@ -1036,4 +1039,17 @@ pub async fn scrape(address: SocketAddr) -> anyhow::Result<String> {
     Ok(String::from_utf8(
         page.into_body().collect().await?.to_bytes().to_vec(),
     )?)
+}
+
+/// Keeps the spans this thread closes until the returned guard drops. A server started on a
+/// single-threaded test runtime runs on this thread, so its spans are kept too.
+#[must_use]
+pub fn capture_spans() -> (InMemorySpanExporter, DefaultGuard) {
+    let spans = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    (spans, tracing::subscriber::set_default(subscriber))
 }

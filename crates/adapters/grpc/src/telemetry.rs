@@ -26,7 +26,7 @@ use tracing::error;
 const METRICS_PATH: &str = "/metrics";
 
 /// The name telemetry knows the server by.
-const SERVICE_NAME: &str = "shuftle-server";
+pub const SERVICE_NAME: &str = "shuftle-server";
 
 /// The upper bounds of the buckets counting call durations, in seconds: those OpenTelemetry sets
 /// for gRPC.

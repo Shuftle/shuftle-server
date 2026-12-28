@@ -122,3 +122,24 @@ async fn a_failed_key_refresh_is_logged_with_its_cause() -> anyhow::Result<()> {
     .await
     .context("the failed refresh was not logged")?
 }
+
+#[tokio::test]
+async fn what_is_logged_during_a_call_names_the_call() -> anyhow::Result<()> {
+    let (logs, _guard) = capture_logs();
+    let address = spawn_server().await?;
+    let mut client = TableServiceClient::connect(format!("http://{address}")).await?;
+
+    let refused = client
+        .subscribe(SubscribeRequest::default())
+        .await
+        .map(|_| ());
+
+    ensure!(refused.is_err(), "got {refused:?}, expected a refusal");
+    let logged = logs.text()?;
+    ensure!(
+        logged.lines().any(|line| line.contains("call refused")
+            && line.contains(r#""rpc.method":"shuftle.table.v1alpha1.TableService/Subscribe""#)),
+        "expected the refusal to name its call, logged: {logged}"
+    );
+    Ok(())
+}

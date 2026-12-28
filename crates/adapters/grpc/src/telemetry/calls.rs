@@ -15,6 +15,7 @@ use opentelemetry::{KeyValue, metrics::Histogram};
 use tonic::{Code, Status};
 use tower_layer::Layer;
 use tower_service::Service;
+use tracing::{Instrument, Span, field::Empty, info_span};
 
 /// The method recorded for a path the protocol does not have, so that callers cannot add to the
 /// metrics by making paths up.
@@ -45,11 +46,28 @@ impl CallsLayer {
             .and_then(|path| self.methods.get(path))
             .map_or(OTHER_METHOD, String::as_str)
             .to_owned();
+        // A span named after no method is named after the system, as the conventions ask.
+        let name = if method == OTHER_METHOD {
+            "grpc"
+        } else {
+            &method
+        };
+        let span = info_span!(
+            "call",
+            otel.name = name,
+            otel.kind = "server",
+            otel.status_code = Empty,
+            rpc.system.name = "grpc",
+            rpc.method = method,
+            rpc.status_code = Empty,
+            error.type = Empty,
+        );
         Call {
             duration: self.duration.clone(),
             method,
             started: Instant::now(),
             status: Code::Cancelled,
+            span,
         }
     }
 }
@@ -87,7 +105,7 @@ where
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
         let mut call = self.layer.call(request.uri().path());
-        let response = self.inner.call(request);
+        let response = self.inner.call(request).instrument(call.span.clone());
         Box::pin(async move {
             let response = response.await?;
             // A refused call has its status in its headers, and no trailers follow.
@@ -105,6 +123,8 @@ struct Call {
     method: String,
     started: Instant,
     status: Code,
+    /// Traces the call, and names it on whatever is logged during it.
+    span: Span,
 }
 
 impl Call {
@@ -121,6 +141,7 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         let status = status_name(self.status);
+        self.span.record("rpc.status_code", status);
         let mut attributes = vec![
             KeyValue::new("rpc.system.name", "grpc"),
             KeyValue::new("rpc.method", self.method.clone()),
@@ -128,6 +149,8 @@ impl Drop for Call {
         ];
         if is_server_error(self.status) {
             attributes.push(KeyValue::new("error.type", status));
+            self.span.record("error.type", status);
+            self.span.record("otel.status_code", "ERROR");
         }
         self.duration
             .record(self.started.elapsed().as_secs_f64(), &attributes);

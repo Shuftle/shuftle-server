@@ -47,6 +47,8 @@ bytes.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
 valkey.workspace = true
 tonic-reflection = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
@@ -62,6 +64,8 @@ dev = ["dep:tonic-reflection"]
 testing = ["dep:proptest", "dep:fail-parallel"]
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+opentelemetry.workspace = true
 fail-parallel.workspace = true
 proto = { workspace = true, features = ["client"] }
 grpc = { workspace = true, features = ["testing"] }

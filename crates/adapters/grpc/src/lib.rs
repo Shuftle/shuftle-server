@@ -37,6 +37,7 @@ use starter::start_games;
 use table::Tables;
 use tables::TableId;
 use telemetry::Metrics;
+pub use telemetry::SERVICE_NAME;
 use tokio::{net::TcpListener, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::{
