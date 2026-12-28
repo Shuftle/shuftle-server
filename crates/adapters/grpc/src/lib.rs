@@ -3,14 +3,16 @@
 mod auth;
 pub mod config;
 mod gameflow;
+mod health;
 mod matchmaking;
 mod starter;
 mod table;
+mod telemetry;
 mod turns;
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::{panic::AssertUnwindSafe, time::Duration};
+use std::{any::Any, panic::AssertUnwindSafe, time::Duration};
 
 use anyhow::Context;
 use auth::AuthLayer;
@@ -19,6 +21,7 @@ use config::{Auth, Cors};
 use fail_parallel::FailPointRegistry;
 use futures_util::FutureExt;
 use gameflow::Gameflows;
+use health::HealthChecks;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use identity::PlayerId;
 use matchmaking::{Matchmaking, matchmake, time_out_offers};
@@ -35,14 +38,18 @@ use proto::{
 use starter::start_games;
 use table::Tables;
 use tables::TableId;
+use telemetry::Metrics;
+pub use telemetry::SERVICE_NAME;
 use tokio::{net::TcpListener, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response, Status,
     transport::{Server, server::TcpIncoming},
 };
+use tonic_health::pb::health_server::HealthServer;
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::error;
 use turns::play_overdue_turns;
 use valkey::{AnyTable, LoadError, Store};
 
@@ -86,6 +93,7 @@ const RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// Returns the error that kept the server from starting or stopped it.
 pub async fn serve(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     store: Store,
@@ -97,7 +105,7 @@ pub async fn serve(
         #[cfg(feature = "testing")]
         failpoints: Arc::new(FailPointRegistry::new()),
     };
-    serve_tables(listener, cors, auth, tables, shutdown).await
+    serve_tables(listener, metrics_listener, cors, auth, tables, shutdown).await
 }
 
 /// Serves like [`serve`], pausing at the fail points configured in `failpoints`.
@@ -108,6 +116,7 @@ pub async fn serve(
 #[cfg(feature = "testing")]
 pub async fn serve_with_failpoints(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     store: Store,
@@ -119,12 +128,13 @@ pub async fn serve_with_failpoints(
         failpoints,
         shutdown: CancellationToken::new(),
     };
-    serve_tables(listener, cors, auth, tables, shutdown).await
+    serve_tables(listener, metrics_listener, cors, auth, tables, shutdown).await
 }
 
 /// Serves like [`serve`], answering table calls with `tables`.
 async fn serve_tables(
     listener: TcpListener,
+    metrics_listener: TcpListener,
     cors: Cors,
     auth: Auth,
     tables: Tables,
@@ -143,18 +153,23 @@ async fn serve_tables(
     let starting = start_games(tables.store.clone(), stopping.clone());
     let timing_out = time_out_offers(tables.store.clone(), stopping.clone());
     let playing_late = play_overdue_turns(tables.store.clone(), stopping.clone());
+    let metrics = Metrics::new()?;
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
         .layer(GrpcWebLayer::new())
+        .layer(metrics.calls()?)
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
+        .add_service(HealthServer::new(HealthChecks {
+            store: tables.store.clone(),
+        }))
         .add_service(VersionServiceServer::new(Version))
         .add_service(MatchmakingServiceServer::new(Matchmaking {
             store: tables.store.clone(),
         }))
         .add_service(GameflowServiceServer::new(Gameflows {
             store: tables.store.clone(),
-            shutdown: stopping,
+            shutdown: stopping.clone(),
         }))
         .add_service(TableServiceServer::new(tables));
     #[cfg(feature = "dev")]
@@ -164,6 +179,7 @@ async fn serve_tables(
             .build_v1()
             .context("building the reflection service")?,
     );
+    let metrics_page = metrics.serve_page(metrics_listener, stopping.clone());
     // TCP_NODELAY as tonic enables it by default; its builder setting skips a listener passed in.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     // All stop with the server's shutdown.
@@ -171,6 +187,7 @@ async fn serve_tables(
     tokio::spawn(starting);
     tokio::spawn(timing_out);
     tokio::spawn(playing_late);
+    tokio::spawn(metrics_page);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
@@ -222,6 +239,12 @@ impl VersionService for Version {
     }
 }
 
+/// The service a call to `path` is made to, if it names a method of one.
+fn service_of(path: &str) -> Option<&str> {
+    let (service, _method) = path.strip_prefix('/')?.split_once('/')?;
+    Some(service)
+}
+
 /// Runs `work`, which returns only when Valkey fails, again after each failure or panic and a
 /// pause, until `shutdown` is cancelled.
 async fn until_shutdown<F>(shutdown: CancellationToken, work: impl Fn() -> F)
@@ -231,7 +254,13 @@ where
     let working = async {
         loop {
             // A panic left to unwind would end the task, and the work with it.
-            AssertUnwindSafe(work()).catch_unwind().await.ok();
+            match AssertUnwindSafe(work()).catch_unwind().await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    error!(error = format!("{error:#}"), "background task failed");
+                }
+                Err(panic) => error!(error = panic_message(&*panic), "background task panicked"),
+            }
             sleep(RETRY_PAUSE).await;
         }
     };
@@ -241,8 +270,18 @@ where
     }
 }
 
+/// What the panic carrying `payload` said.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+
 /// The gRPC status for `error`, a failure the caller can do nothing about.
-fn internal_status(_error: anyhow::Error) -> Status {
+fn internal_status(error: anyhow::Error) -> Status {
+    error!(error = format!("{error:#}"), "internal error");
     Status::internal("internal server error")
 }
 
@@ -326,5 +365,52 @@ mod tests {
         shutdown.cancel();
         working.await?;
         Ok(())
+    }
+
+    /// Runs `work` in the background until it has logged an error holding `cause`.
+    async fn ensure_logged<F>(
+        work: impl Fn() -> F + Send + Sync + 'static,
+        cause: &str,
+    ) -> anyhow::Result<()>
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let (logs, _guard) = ::test_utils::capture_logs();
+        let shutdown = CancellationToken::new();
+        let working = tokio::spawn(until_shutdown(shutdown.clone(), work));
+
+        let logged = timeout(RERUN_GUARD, async {
+            while !logs
+                .text()?
+                .lines()
+                .any(|line| line.contains(r#""level":"ERROR""#) && line.contains(cause))
+            {
+                sleep(RETRY_PAUSE).await;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+
+        shutdown.cancel();
+        working.await?;
+        logged.with_context(|| format!("no error with {cause:?} was logged"))?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_fails_is_logged_with_its_cause() -> anyhow::Result<()> {
+        ensure_logged(
+            || async { Err(anyhow::anyhow!("the root cause").context("the work")) },
+            "the root cause",
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_panics_is_logged_with_its_message() -> anyhow::Result<()> {
+        ensure_logged(
+            || async { resume_unwind(Box::new("a bug in the work")) },
+            "a bug in the work",
+        )
+        .await
     }
 }

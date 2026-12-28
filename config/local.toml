@@ -11,3 +11,7 @@ jwks_url = "http://localhost:8180/realms/shuftle/protocol/openid-connect/certs"
 
 [valkey]
 url = "redis://127.0.0.1:56379"
+
+[telemetry]
+metrics_listen = "127.0.0.1:9464"
+traces = "none"

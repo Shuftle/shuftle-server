@@ -3,10 +3,10 @@
 use std::{
     cell::OnceCell,
     fmt::Debug,
-    fs, future,
+    fs, future, io,
     net::SocketAddr,
     sync::{
-        Arc, LazyLock, RwLock,
+        Arc, LazyLock, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -23,7 +23,7 @@ use bytes::Bytes;
 use fail_parallel::FailPointRegistry;
 use grpc::config::{Auth, Cors, Valkey};
 use http_body::Body;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -37,6 +37,8 @@ use jsonwebtoken::{
         RSAKeyParameters, RSAKeyType,
     },
 };
+use opentelemetry::trace::TracerProvider;
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use pkcs8::PrivateKeyInfoRef;
 use proptest::{
     strategy::Strategy,
@@ -50,7 +52,14 @@ use shuftlib::{
     tressette::{self, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
 };
 use tables::{NewTable, Table};
+use tokio::{
+    io::copy_bidirectional,
+    net::TcpStream,
+    task::{JoinHandle, JoinSet},
+};
 use tokio::{net::TcpListener, runtime::Builder};
+use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::layer::SubscriberExt;
 use url::Url;
 use uuid::Uuid;
 use valkey::Store;
@@ -73,7 +82,7 @@ pub async fn spawn_server() -> anyhow::Result<SocketAddr> {
 /// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
     let keys = KeyServer::start(&[TestKey::published()?]).await?;
-    spawn(cors, keys.url().clone(), future::pending()).await
+    Ok(spawn(cors, keys.url().clone(), future::pending()).await?.0)
 }
 
 /// Starts the server on a free port of this machine, trusting the keys published at `jwks_url`,
@@ -83,14 +92,15 @@ pub async fn spawn_server_with_cors(cors: Cors) -> anyhow::Result<SocketAddr> {
 ///
 /// Returns the error that kept the server from listening or reaching the test Valkey.
 pub async fn spawn_server_with_keys(jwks_url: &Url) -> anyhow::Result<SocketAddr> {
-    spawn(
+    let (address, _) = spawn(
         Cors {
             allowed_origins: Vec::new(),
         },
         jwks_url.clone(),
         future::pending(),
     )
-    .await
+    .await?;
+    Ok(address)
 }
 
 /// Starts the server on a free port of this machine, shutting down when `shutdown` completes, and
@@ -106,7 +116,7 @@ pub async fn spawn_server_until(
     let cors = Cors {
         allowed_origins: Vec::new(),
     };
-    spawn(cors, keys.url().clone(), shutdown).await
+    Ok(spawn(cors, keys.url().clone(), shutdown).await?.0)
 }
 
 /// Starts the server on a free port of this machine, pausing at the fail points configured in
@@ -123,6 +133,7 @@ pub async fn spawn_server_with_failpoints(
     let address = listener.local_addr()?;
     tokio::spawn(grpc::serve_with_failpoints(
         listener,
+        TcpListener::bind("127.0.0.1:0").await?,
         Cors {
             allowed_origins: Vec::new(),
         },
@@ -140,17 +151,20 @@ async fn spawn(
     cors: Cors,
     jwks_url: Url,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<SocketAddr> {
+) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    let metrics = TcpListener::bind("127.0.0.1:0").await?;
+    let metrics_address = metrics.local_addr()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(grpc::serve(
         listener,
+        metrics,
         cors,
         test_auth(jwks_url)?,
         test_store().await?,
         shutdown,
     ));
-    Ok(address)
+    Ok((address, metrics_address))
 }
 
 /// The configuration file naming the services `scripts/db.sh start` runs.
@@ -454,6 +468,38 @@ pub async fn block_table_steps(table_id: &str) -> anyhow::Result<()> {
         .set(format!("table:{table_id}:steps"), "no stream")
         .await
         .with_context(|| format!("blocking the steps of table {table_id}"))
+}
+
+/// Makes the rules of the match `offer_id` unreadable.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from doing so.
+pub async fn garble_offer_rules(offer_id: &str) -> anyhow::Result<()> {
+    garble(&format!("offer:{offer_id}:rules")).await
+}
+
+/// Makes the config of the table `table_id` unreadable.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from doing so.
+pub async fn garble_table_config(table_id: &str) -> anyhow::Result<()> {
+    garble(&format!("table:{table_id}:config")).await
+}
+
+/// Replaces what `key` holds with bytes that decode as nothing, keeping its time to live.
+async fn garble(key: &str) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    redis::cmd("SET")
+        .arg(key)
+        .arg(&[u8::MAX])
+        .arg("XX")
+        .arg("KEEPTTL")
+        .query_async::<String>(&mut connection)
+        .await
+        .with_context(|| format!("garbling {key}"))?;
+    Ok(())
 }
 
 /// A connection to the test Valkey.
@@ -949,4 +995,168 @@ pub fn dealt_table() -> anyhow::Result<Table<Tressette>> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let table = NewTable::<Tressette>::new(tressette::Config::default(), players)?;
     Ok(Table::start(table, unshuffled_deal()?)?)
+}
+
+/// What the code running on this thread logged since [`capture_logs`].
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    /// The log lines so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the lines cannot be read.
+    pub fn text(&self) -> anyhow::Result<String> {
+        let bytes = self
+            .0
+            .lock()
+            .map_err(|error| anyhow!("reading the logs: {error}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps what this thread logs until the returned guard drops. A server started on a
+/// single-threaded test runtime runs on this thread, so its logs are kept too.
+#[must_use]
+pub fn capture_logs() -> (Logs, DefaultGuard) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+/// Starts a server like [`spawn_server`] and returns its address and the address of its metrics
+/// page.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_with_metrics() -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let cors = Cors {
+        allowed_origins: Vec::new(),
+    };
+    spawn(cors, keys.url().clone(), future::pending()).await
+}
+
+/// The metrics page at `address`.
+///
+/// # Errors
+///
+/// Returns the error that kept the page from being read.
+pub async fn scrape(address: SocketAddr) -> anyhow::Result<String> {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let page = client
+        .get(format!("http://{address}/metrics").parse()?)
+        .await?;
+    let status = page.status();
+    ensure!(
+        status == StatusCode::OK,
+        "the metrics page answered {status}"
+    );
+    Ok(String::from_utf8(
+        page.into_body().collect().await?.to_bytes().to_vec(),
+    )?)
+}
+
+/// Keeps the spans this thread closes until the returned guard drops. A server started on a
+/// single-threaded test runtime runs on this thread, so its spans are kept too.
+#[must_use]
+pub fn capture_spans() -> (InMemorySpanExporter, DefaultGuard) {
+    let spans = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    (spans, tracing::subscriber::set_default(subscriber))
+}
+
+/// A way to the test Valkey that can be cut, as a failing network would.
+pub struct ValkeyProxy {
+    /// Reaches this test's database through the proxy.
+    url: Url,
+    /// Accepts and forwards the connections.
+    forwarding: JoinHandle<()>,
+}
+
+impl ValkeyProxy {
+    /// Starts forwarding to the test Valkey.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the proxy from listening.
+    pub async fn start() -> anyhow::Result<Self> {
+        let mut url = test_valkey_url()?;
+        let target = url
+            .socket_addrs(|| None)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("{url} should name an address"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        url.set_port(Some(port))
+            .ok()
+            .with_context(|| format!("{url} should take a port"))?;
+        let forwarding = tokio::spawn(async move {
+            // Dropped with the task, which closes every connection.
+            let mut connections = JoinSet::new();
+            while let Ok((mut client, _)) = listener.accept().await {
+                connections.spawn(async move {
+                    if let Ok(mut valkey) = TcpStream::connect(target).await {
+                        copy_bidirectional(&mut client, &mut valkey).await.ok();
+                    }
+                });
+            }
+        });
+        Ok(Self { url, forwarding })
+    }
+
+    /// Closes every connection through the proxy and refuses new ones.
+    pub async fn cut(&mut self) {
+        self.forwarding.abort();
+        // Waited for, so that nothing is forwarded once this returns.
+        (&mut self.forwarding).await.ok();
+    }
+}
+
+/// Starts a server like [`spawn_server`] reaching Valkey through `proxy`, and returns its address.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_through(proxy: &ValkeyProxy) -> anyhow::Result<SocketAddr> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(grpc::serve(
+        listener,
+        TcpListener::bind("127.0.0.1:0").await?,
+        Cors {
+            allowed_origins: Vec::new(),
+        },
+        test_auth(keys.url().clone())?,
+        Store::connect(&proxy.url).await?,
+        future::pending(),
+    ));
+    Ok(address)
 }

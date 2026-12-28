@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use anyhow::ensure;
 use grpc::config::{
-    AllowedOrigin, Auth, Config, Cors, Valkey,
+    AllowedOrigin, Auth, Config, Cors, Telemetry, Traces, Valkey,
     test_utils::{canonical_origin, origin_parts},
 };
 use proptest::{
@@ -28,6 +28,10 @@ fn reads_the_listen_address() -> anyhow::Result<()> {
 
         [valkey]
         url = "redis://valkey.example:6379"
+
+        [telemetry]
+        metrics_listen = "0.0.0.0:9464"
+        traces = "http://collector.example:4317"
     "#
     .parse()?;
 
@@ -45,6 +49,10 @@ fn reads_the_listen_address() -> anyhow::Result<()> {
         },
         valkey: Valkey {
             url: Url::parse("redis://valkey.example:6379")?,
+        },
+        telemetry: Telemetry {
+            metrics_listen: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 9464)),
+            traces: Traces::To(Url::parse("http://collector.example:4317")?),
         },
     };
     ensure!(actual == expected, "got {actual:?}, expected {expected:?}");
@@ -136,4 +144,15 @@ proptest! {
             "got {result:?}, expected {expected}"
         );
     }
+}
+
+#[test]
+fn reads_none_as_no_traces() -> anyhow::Result<()> {
+    let result = Traces::try_from("none".to_owned());
+
+    ensure!(
+        matches!(result, Ok(Traces::Off)),
+        "got {result:?}, expected no traces"
+    );
+    Ok(())
 }
