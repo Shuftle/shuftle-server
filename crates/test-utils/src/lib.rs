@@ -405,6 +405,25 @@ pub async fn expire_offer(offer_id: &str) -> anyhow::Result<()> {
 ///
 /// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
 pub async fn set_time_to_answer(offer_id: &str, left: Duration) -> anyhow::Result<()> {
+    set_time_left("offers:deadlines", offer_id, left)
+        .await
+        .with_context(|| format!("setting the time to answer the offer {offer_id}"))
+}
+
+/// Leaves `left` to finish the turn at the table `table_id`, if that turn is timed.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from answering; run `scripts/db.sh start` first.
+pub async fn set_turn_time_left(table_id: &str, left: Duration) -> anyhow::Result<()> {
+    set_time_left("turns:deadlines", table_id, left)
+        .await
+        .with_context(|| format!("setting the time left for the turn at table {table_id}"))
+}
+
+/// Moves the deadline of `member` in the sorted set `deadlines`, if it has one, to `left` from
+/// now.
+async fn set_time_left(deadlines: &str, member: &str, left: Duration) -> anyhow::Result<()> {
     let mut connection = test_valkey().await?;
     let (seconds, microseconds): (u64, u64) = redis::cmd("TIME")
         .query_async(&mut connection)
@@ -414,13 +433,13 @@ pub async fn set_time_to_answer(offer_id: &str, left: Duration) -> anyhow::Resul
         .as_micros()
         .to_string();
     redis::cmd("ZADD")
-        .arg("offers:deadlines")
+        .arg(deadlines)
         .arg("XX")
         .arg(deadline)
-        .arg(offer_id)
+        .arg(member)
         .exec_async(&mut connection)
         .await
-        .with_context(|| format!("setting the time to answer the offer {offer_id}"))
+        .context("writing the deadline")
 }
 
 /// Puts a value that takes no steps where the table `table_id` keeps them, so that storing the

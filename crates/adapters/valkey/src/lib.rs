@@ -3,6 +3,7 @@
 mod notes;
 mod queue;
 mod start;
+mod turns;
 
 use std::{collections::HashMap, fmt::Display, time::Duration};
 
@@ -11,13 +12,13 @@ use identity::PlayerId;
 use prost::Message;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
 use redis::{
-    AsyncCommands, AsyncConnectionConfig, Client, Cmd, Pipeline, RedisError,
+    AsyncCommands, AsyncConnectionConfig, Client, Pipeline, RedisError,
     aio::{ConnectionManager, MultiplexedConnection},
     streams::{StreamId, StreamMaxlen, StreamRangeReply, StreamReadOptions, StreamReadReply},
 };
 use shuftlib::{
-    engine::StepOf,
-    tressette::{self, Seat, Tressette},
+    engine::{Step, StepOf},
+    tressette::{self, Action, Seat, Tressette},
 };
 use tables::{NewTable, StepNo, Table, TableId};
 use thiserror::Error;
@@ -26,6 +27,8 @@ use uuid::Uuid;
 
 pub use queue::{AnswerError, EnqueueError, LeaveError, LineFollower, MATCH_PLAYERS, Offer};
 pub use start::{AnyNewTable, ReadyFollower, ReadyMatch};
+pub use turns::NextTurn;
+use turns::Turn;
 
 /// The part of Valkey's refusal of an `XADD` whose entry ID is not above the last one. The refusal
 /// carries only the generic `ERR` code, so the text is what identifies it.
@@ -234,25 +237,46 @@ impl Store {
         after: StepNo,
         table: &AnyTable,
     ) -> Result<(), AppendError> {
-        let records = match table {
-            AnyTable::Tressette(table) => usize::try_from(after.0)
-                .ok()
-                .and_then(|after| table.log().get(after..))
-                .with_context(|| {
-                    format!(
-                        "table {id} should hold the step {} it was loaded at. This is a bug.",
-                        after.0
+        let (records, turn) = match table {
+            AnyTable::Tressette(table) => {
+                let steps = usize::try_from(after.0)
+                    .ok()
+                    .and_then(|after| table.log().get(after..))
+                    .with_context(|| {
+                        format!(
+                            "table {id} should hold the step {} it was loaded at. This is a bug.",
+                            after.0
+                        )
+                    })
+                    .map_err(AppendError::Internal)?;
+                // A declaration leaves the seat its turn, with the time it had left.
+                let played = steps.iter().any(|step| {
+                    matches!(
+                        step,
+                        Step::Act {
+                            action: Action::Play(_) | Action::Lead { .. },
+                            ..
+                        }
                     )
-                })
-                .map_err(AppendError::Internal)?
-                .iter()
-                .cloned()
-                .map(tressette_record)
-                .collect::<Vec<_>>(),
+                });
+                let turn = if table.is_over() {
+                    Turn::End
+                } else if played {
+                    Turn::Start
+                } else {
+                    Turn::Keep
+                };
+                let records = steps
+                    .iter()
+                    .cloned()
+                    .map(tressette_record)
+                    .collect::<Vec<_>>();
+                (records, turn)
+            }
         };
         let mut pipe = redis::pipe();
         pipe.atomic()
-            .add_command(steps_entry(id, after, &records))
+            .add_command(turns::save_steps(id, after, &records, turn))
             .ignore();
         let AnyTable::Tressette(table) = table;
         expire_later(
@@ -564,7 +588,7 @@ fn table_writes(id: TableId, table: &AnyTable) -> (Pipeline, wire::Config, Vec<P
         .ignore()
         .hset_multiple(seats_key(id), &seats)
         .ignore();
-    pipe.add_command(steps_entry(id, StepNo(0), &records))
+    pipe.add_command(turns::save_steps(id, StepNo(0), &records, Turn::Start))
         .ignore();
     for &player in &players {
         pipe.xadd_maxlen(
@@ -777,14 +801,6 @@ pub enum AnyTable {
 /// The command appending `records` to the table `id`, right after step `after`, as one entry
 /// whose ID is the number of its first step and whose fields are named by step number. Valkey
 /// refuses it when the stream already holds that step.
-fn steps_entry(id: TableId, after: StepNo, records: &[wire::StepRecord]) -> Cmd {
-    let fields = (after.0 + 1..)
-        .zip(records)
-        .map(|(step_no, record)| (step_no.to_string(), record.encode_to_vec()))
-        .collect::<Vec<_>>();
-    Cmd::xadd(steps_key(id), format!("{}-0", after.0 + 1), &fields)
-}
-
 /// How the tressette `step` is stored.
 fn tressette_record(step: StepOf<Tressette>) -> wire::StepRecord {
     wire::StepRecord {

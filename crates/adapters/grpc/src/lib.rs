@@ -6,6 +6,7 @@ mod gameflow;
 mod matchmaking;
 mod starter;
 mod table;
+mod turns;
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use tonic::{
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use turns::play_overdue_turns;
 use valkey::{AnyTable, LoadError, Store};
 
 /// How long browsers may reuse a preflight's answer: a day, as tonic-web's former built-in CORS
@@ -140,6 +142,7 @@ async fn serve_tables(
     let matchmaking = matchmake(tables.store.clone(), stopping.clone());
     let starting = start_games(tables.store.clone(), stopping.clone());
     let timing_out = time_out_offers(tables.store.clone(), stopping.clone());
+    let playing_late = play_overdue_turns(tables.store.clone(), stopping.clone());
     let router = Server::builder()
         .accept_http1(cfg!(feature = "dev"))
         .layer(cors_layer(&cors)?)
@@ -167,6 +170,7 @@ async fn serve_tables(
     tokio::spawn(matchmaking);
     tokio::spawn(starting);
     tokio::spawn(timing_out);
+    tokio::spawn(playing_late);
     router
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await

@@ -25,7 +25,8 @@ use shuftlib::{
 use tables::{NewTable, Table};
 use test_utils::{
     Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
-    spawn_server, spawn_server_until, spawn_server_with_failpoints, test_store, unshuffled_deal,
+    set_turn_time_left, spawn_server, spawn_server_until, spawn_server_with_failpoints, test_store,
+    unshuffled_deal,
 };
 use tokio::{
     sync::oneshot,
@@ -910,6 +911,34 @@ async fn a_subscription_ends_as_unavailable_when_the_server_shuts_down() -> anyh
         next.as_ref()
             .is_err_and(|status| status.code() == Code::Unavailable),
         "got {next:?}, expected UNAVAILABLE"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_starting_up_plays_a_card_for_a_late_player() -> anyhow::Result<()> {
+    let table = NewTable::<Tressette>::new(Config::default(), seating(Seat::North)?)?;
+    let table = Table::start(table, unshuffled_deal()?)?;
+    let session = Session::<Tressette>::replay(Config::default(), table.log().to_vec())?;
+    let table_id = stored(table).await?;
+    set_turn_time_left(&table_id.value, Duration::ZERO).await?;
+
+    let address = spawn_server().await?;
+    let before = u64::try_from(session.log().len())?;
+    let mut stream = subscription_since(address, PLAYER, table_id, before).await??;
+    let received = next_messages(&mut stream, 1).await?;
+
+    // Any card the player to act may play.
+    let seat = *session.status().to_act().first().context("nobody to act")?;
+    let mut expected = Vec::new();
+    for &card in session.observe(seat).legal_cards() {
+        let mut after = session.clone();
+        after.act(seat, Action::Play(card))?;
+        expected.push(steps(&after, Seat::North, before)?);
+    }
+    ensure!(
+        expected.contains(&received),
+        "got {received:?}, expected one of {expected:?}"
     );
     Ok(())
 }
