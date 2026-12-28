@@ -298,6 +298,20 @@ impl Store {
             })
     }
 
+    /// Checks that Valkey answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept it from answering.
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        let mut connection = self.connection.clone();
+        redis::cmd("PING")
+            .query_async::<String>(&mut connection)
+            .await
+            .context("pinging Valkey")?;
+        Ok(())
+    }
+
     /// Loads the table `id`.
     ///
     /// # Errors

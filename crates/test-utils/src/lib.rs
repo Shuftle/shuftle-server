@@ -52,6 +52,11 @@ use shuftlib::{
     tressette::{self, Deal, HAND_SIZE, PerSeat, Seat, Tressette, TressetteCard},
 };
 use tables::{NewTable, Table};
+use tokio::{
+    io::copy_bidirectional,
+    net::TcpStream,
+    task::{JoinHandle, JoinSet},
+};
 use tokio::{net::TcpListener, runtime::Builder};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt;
@@ -1084,4 +1089,74 @@ pub fn capture_spans() -> (InMemorySpanExporter, DefaultGuard) {
     let subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
     (spans, tracing::subscriber::set_default(subscriber))
+}
+
+/// A way to the test Valkey that can be cut, as a failing network would.
+pub struct ValkeyProxy {
+    /// Reaches this test's database through the proxy.
+    url: Url,
+    /// Accepts and forwards the connections.
+    forwarding: JoinHandle<()>,
+}
+
+impl ValkeyProxy {
+    /// Starts forwarding to the test Valkey.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the proxy from listening.
+    pub async fn start() -> anyhow::Result<Self> {
+        let mut url = test_valkey_url()?;
+        let target = url
+            .socket_addrs(|| None)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("{url} should name an address"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        url.set_port(Some(port))
+            .ok()
+            .with_context(|| format!("{url} should take a port"))?;
+        let forwarding = tokio::spawn(async move {
+            // Dropped with the task, which closes every connection.
+            let mut connections = JoinSet::new();
+            while let Ok((mut client, _)) = listener.accept().await {
+                connections.spawn(async move {
+                    if let Ok(mut valkey) = TcpStream::connect(target).await {
+                        copy_bidirectional(&mut client, &mut valkey).await.ok();
+                    }
+                });
+            }
+        });
+        Ok(Self { url, forwarding })
+    }
+
+    /// Closes every connection through the proxy and refuses new ones.
+    pub async fn cut(&mut self) {
+        self.forwarding.abort();
+        // Waited for, so that nothing is forwarded once this returns.
+        (&mut self.forwarding).await.ok();
+    }
+}
+
+/// Starts a server like [`spawn_server`] reaching Valkey through `proxy`, and returns its address.
+///
+/// # Errors
+///
+/// Returns the error that kept the server from listening or reaching the test Valkey.
+pub async fn spawn_server_through(proxy: &ValkeyProxy) -> anyhow::Result<SocketAddr> {
+    let keys = KeyServer::start(&[TestKey::published()?]).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(grpc::serve(
+        listener,
+        TcpListener::bind("127.0.0.1:0").await?,
+        Cors {
+            allowed_origins: Vec::new(),
+        },
+        test_auth(keys.url().clone())?,
+        Store::connect(&proxy.url).await?,
+        future::pending(),
+    ));
+    Ok(address)
 }

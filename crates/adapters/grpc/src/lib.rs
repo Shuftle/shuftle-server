@@ -3,6 +3,7 @@
 mod auth;
 pub mod config;
 mod gameflow;
+mod health;
 mod matchmaking;
 mod starter;
 mod table;
@@ -20,6 +21,7 @@ use config::{Auth, Cors};
 use fail_parallel::FailPointRegistry;
 use futures_util::FutureExt;
 use gameflow::Gameflows;
+use health::HealthChecks;
 use http::{HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use identity::PlayerId;
 use matchmaking::{Matchmaking, matchmake, time_out_offers};
@@ -44,6 +46,7 @@ use tonic::{
     Request, Response, Status,
     transport::{Server, server::TcpIncoming},
 };
+use tonic_health::pb::health_server::HealthServer;
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::error;
@@ -157,6 +160,9 @@ async fn serve_tables(
         .layer(GrpcWebLayer::new())
         .layer(metrics.calls()?)
         .layer(AuthLayer::new(&auth).context("building the authentication layer")?)
+        .add_service(HealthServer::new(HealthChecks {
+            store: tables.store.clone(),
+        }))
         .add_service(VersionServiceServer::new(Version))
         .add_service(MatchmakingServiceServer::new(Matchmaking {
             store: tables.store.clone(),
@@ -231,6 +237,12 @@ impl VersionService for Version {
             version: Some(version),
         }))
     }
+}
+
+/// The service a call to `path` is made to, if it names a method of one.
+fn service_of(path: &str) -> Option<&str> {
+    let (service, _method) = path.strip_prefix('/')?.split_once('/')?;
+    Some(service)
 }
 
 /// Runs `work`, which returns only when Valkey fails, again after each failure or panic and a

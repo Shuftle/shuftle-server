@@ -19,15 +19,19 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::{sync::Mutex, time::Instant};
 use tonic::Status;
+use tonic_health::pb::health_server;
 use tower_layer::Layer;
 use tower_service::Service;
 use tracing::{error, warn};
 use url::Url;
 
-use crate::config::Auth;
+use crate::{config::Auth, service_of};
 
 /// The services anyone may call without a token.
-const PUBLIC_SERVICES: [&str; 1] = ["shuftle.version.v1.VersionService"];
+const PUBLIC_SERVICES: [&str; 2] = [
+    "shuftle.version.v1.VersionService",
+    health_server::SERVICE_NAME,
+];
 
 /// The reflection service, public in development builds for tools such as grpcurl.
 const REFLECTION_SERVICE: &str = "grpc.reflection.v1.ServerReflection";
@@ -351,11 +355,7 @@ impl Refusal {
 
 /// Whether the call at `path` needs no token.
 fn is_public(path: &str) -> bool {
-    let service = path
-        .strip_prefix('/')
-        .and_then(|path| path.split_once('/'))
-        .map(|(service, _method)| service);
-    service.is_some_and(|service| {
+    service_of(path).is_some_and(|service| {
         PUBLIC_SERVICES.contains(&service)
             || (cfg!(feature = "dev") && service == REFLECTION_SERVICE)
     })

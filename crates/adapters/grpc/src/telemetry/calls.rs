@@ -13,9 +13,12 @@ use http::{HeaderMap, Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use opentelemetry::{KeyValue, metrics::Histogram};
 use tonic::{Code, Status};
+use tonic_health::pb::health_server;
 use tower_layer::Layer;
 use tower_service::Service;
 use tracing::{Instrument, Span, field::Empty, info_span};
+
+use crate::service_of;
 
 /// The method recorded for a path the protocol does not have, so that callers cannot add to the
 /// metrics by making paths up.
@@ -104,13 +107,23 @@ where
     }
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
-        let mut call = self.layer.call(request.uri().path());
-        let response = self.inner.call(request).instrument(call.span.clone());
+        let path = request.uri().path();
+        // Health checks arrive every few seconds and would bury the calls players make.
+        let mut call =
+            (service_of(path) != Some(health_server::SERVICE_NAME)).then(|| self.layer.call(path));
+        let span = call
+            .as_ref()
+            .map_or_else(Span::none, |call| call.span.clone());
+        let response = self.inner.call(request).instrument(span);
         Box::pin(async move {
             let response = response.await?;
             // A refused call has its status in its headers, and no trailers follow.
-            let ended = call.read_status(response.headers());
-            let call = (!ended).then_some(call);
+            if call
+                .as_mut()
+                .is_some_and(|call| call.read_status(response.headers()))
+            {
+                call = None;
+            }
             Ok(response.map(|body| Measured { body, call }))
         })
     }

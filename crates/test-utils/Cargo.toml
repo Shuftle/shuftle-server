@@ -27,7 +27,7 @@ shuftlib.workspace = true
 tables.workspace = true
 grpc = { workspace = true, features = ["testing"] }
 fail-parallel.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
