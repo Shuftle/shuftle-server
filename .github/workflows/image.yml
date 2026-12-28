@@ -1,0 +1,34 @@
+# Catches broken packaging before merge. Publishing is in publish.yml.
+name: Image
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/image.yml
+      - flake.nix
+      - flake.lock
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - shuftle-protocol
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the image
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+      - name: Build
+        run: nix build .#image
