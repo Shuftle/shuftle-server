@@ -7,6 +7,7 @@ use prost::Message;
 use proto::shuftle::table::v1alpha1 as wire;
 use redis::{AsyncCommands, Cmd, streams::StreamRangeReply};
 use tables::{StepNo, TableId};
+use tracing::error;
 
 use crate::{AnyTable, Store, config_key, read_table, seats_key, steps_key};
 
@@ -136,9 +137,24 @@ impl Store {
                     .with_context(|| format!("dropping the turn at table {id}"))?;
                 continue;
             };
-            let table = read_table(&config, seats, &steps)
-                .with_context(|| format!("reading table {id}"))?;
-            return Ok(NextTurn::Overdue { id, table });
+            match read_table(&config, seats, &steps) {
+                Ok(table) => return Ok(NextTurn::Overdue { id, table }),
+                // Tried again a turn later, so that the turns behind it are played.
+                Err(error) => {
+                    error!(error = format!("{error:#}"), "cannot read table {id}");
+                    let now = Duration::from_secs(seconds) + Duration::from_micros(microseconds);
+                    let later = u64::try_from((now + TURN_TIME).as_micros())
+                        .context("the deadline should fit a u64. This is a bug.")?;
+                    redis::cmd("ZADD")
+                        .arg(TURNS_KEY)
+                        .arg("XX")
+                        .arg(later)
+                        .arg(id.to_string())
+                        .query_async::<()>(&mut connection)
+                        .await
+                        .with_context(|| format!("putting off the turn at table {id}"))?;
+                }
+            }
         }
     }
 

@@ -24,9 +24,9 @@ use shuftlib::{
 };
 use tables::{NewTable, Table};
 use test_utils::{
-    Claims, TestKey, check_against_server, connections_named, dealt_table, not_a_uuid,
-    set_turn_time_left, spawn_server, spawn_server_until, spawn_server_with_failpoints, test_store,
-    unshuffled_deal,
+    Claims, TestKey, capture_logs, check_against_server, connections_named, dealt_table,
+    garble_table_config, not_a_uuid, set_turn_time_left, spawn_server, spawn_server_until,
+    spawn_server_with_failpoints, test_store, unshuffled_deal,
 };
 use tokio::{
     sync::oneshot,
@@ -1021,6 +1021,38 @@ async fn a_subscriber_sees_the_time_left_for_the_turn() -> anyhow::Result<()> {
     ensure!(
         left.is_some_and(|left| !left.is_zero() && left <= little),
         "got {left:?}, expected at most {little:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_table_that_cannot_be_read_does_not_stop_other_turns() -> anyhow::Result<()> {
+    let (logs, _guard) = capture_logs();
+    let start = || -> anyhow::Result<Table<Tressette>> {
+        let table = NewTable::<Tressette>::new(Config::default(), seating(Seat::North)?)?;
+        Ok(Table::start(table, unshuffled_deal()?)?)
+    };
+    let broken = stored(start()?).await?;
+    garble_table_config(&broken.value).await?;
+    set_turn_time_left(&broken.value, Duration::ZERO).await?;
+    let table = start()?;
+    let before = u64::try_from(table.log().len())?;
+    let table_id = stored(table).await?;
+    set_turn_time_left(&table_id.value, Duration::ZERO).await?;
+
+    let address = spawn_server().await?;
+
+    let mut stream = subscription_since(address, PLAYER, table_id, before).await??;
+    let mut received = next_messages(&mut stream, 1).await?;
+    // The time left comes first when the card is not yet played.
+    if received == [time_left()?] {
+        received = next_messages(&mut stream, 1).await?;
+    }
+    ensure!(received != [time_left()?], "no card was played");
+    let logged = logs.text()?;
+    ensure!(
+        logged.contains(&format!("cannot read table {}", broken.value)),
+        "expected the broken table to be logged: {logged}"
     );
     Ok(())
 }
