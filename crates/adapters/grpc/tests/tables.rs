@@ -597,7 +597,10 @@ fn a_resuming_player_gets_the_steps_it_missed() -> anyhow::Result<()> {
         |address, (session, seat, since_step)| async move {
             let table = NewTable::<Tressette>::new(*session.config(), seating(seat)?)?;
             let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
-            let expected = steps(&session, seat, since_step)?;
+            let mut expected = steps(&session, seat, since_step)?;
+            if !matches!(session.status(), engine::Status::Over(_)) {
+                expected.push(time_left()?);
+            }
 
             let mut stream = subscription_since(address, PLAYER, table_id, since_step).await??;
             let received = next_messages(&mut stream, expected.len()).await?;
@@ -611,6 +614,45 @@ fn a_resuming_player_gets_the_steps_it_missed() -> anyhow::Result<()> {
     )
 }
 
+/// The longest a seat can have left for its turn.
+const TURN_TIME: Duration = Duration::from_secs(30);
+
+/// The time left message as `next_message` reports it, whatever time it carried.
+fn time_left() -> anyhow::Result<SubscribeResponse> {
+    Ok(SubscribeResponse {
+        kind: Some(Kind::Clock(table_wire::Clock {
+            kind: Some(table_wire::clock::Kind::PerMove(table_wire::PerMoveClock {
+                left: Some(TURN_TIME.try_into()?),
+            })),
+        })),
+    })
+}
+
+/// The next message on `stream`, failing if none arrives in time. The time left is never the same
+/// twice, so it is checked to fit a turn and reported as `time_left`.
+async fn next_message(
+    stream: &mut Streaming<SubscribeResponse>,
+) -> anyhow::Result<Option<SubscribeResponse>> {
+    let message = timeout(STEP_WAIT, stream.message())
+        .await
+        .context("no message arrived")??;
+    let Some(SubscribeResponse {
+        kind:
+            Some(Kind::Clock(table_wire::Clock {
+                kind: Some(table_wire::clock::Kind::PerMove(table_wire::PerMoveClock { left })),
+            })),
+    }) = message
+    else {
+        return Ok(message);
+    };
+    let left = left.map(Duration::try_from).transpose()?;
+    ensure!(
+        left.is_some_and(|left| left <= TURN_TIME),
+        "got {left:?} left, expected at most {TURN_TIME:?}"
+    );
+    time_left().map(Some)
+}
+
 /// The next `count` messages on `stream`, failing if one does not arrive in time.
 async fn next_messages(
     stream: &mut Streaming<SubscribeResponse>,
@@ -618,9 +660,8 @@ async fn next_messages(
 ) -> anyhow::Result<Vec<SubscribeResponse>> {
     let mut received = Vec::with_capacity(count);
     while received.len() < count {
-        let message = timeout(STEP_WAIT, stream.message())
-            .await
-            .context("no message arrived")??
+        let message = next_message(stream)
+            .await?
             .with_context(|| format!("the stream ended after {received:?}"))?;
         received.push(message);
     }
@@ -658,7 +699,10 @@ fn a_subscriber_gets_a_step_taken_after_its_snapshot() -> anyhow::Result<()> {
             let table_id = stored(Table::replay(table, session.log().to_vec())?).await?;
             let watching = player_in(&players, watcher)?;
             let before = u64::try_from(session.log().len())?;
-            let expected = steps(&after, watcher, before)?;
+            let mut expected = steps(&after, watcher, before)?;
+            if !matches!(after.status(), engine::Status::Over(_)) {
+                expected.push(time_left()?);
+            }
 
             let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
             let first = stream.message().await?;
@@ -666,6 +710,7 @@ fn a_subscriber_gets_a_step_taken_after_its_snapshot() -> anyhow::Result<()> {
                 first.as_ref() == Some(&snapshot(&session, watcher)?),
                 "got {first:?}, expected the snapshot before the action"
             );
+            next_messages(&mut stream, 1).await?;
             act(address, table_id, before, action).await??;
             let received = next_messages(&mut stream, expected.len()).await?;
 
@@ -731,12 +776,12 @@ fn a_move_and_the_deal_it_causes_reach_a_subscriber_as_two_steps() -> anyhow::Re
             let watching = player_in(&players, watcher)?;
             let before = u64::try_from(session.log().len())?;
             let mut live = subscription_as(address, &watching, table_id.clone()).await??;
-            next_messages(&mut live, 1).await?;
+            next_messages(&mut live, 2).await?;
 
             act(address, table_id.clone(), before, action).await??;
-            let received = next_messages(&mut live, 2).await?;
+            let received = next_messages(&mut live, 3).await?;
             let mut resumed = subscription_since(address, &watching, table_id, before).await??;
-            let expected = next_messages(&mut resumed, 2).await?;
+            let expected = next_messages(&mut resumed, 3).await?;
 
             ensure!(
                 received == expected,
@@ -780,7 +825,7 @@ fn a_subscriber_gets_the_last_step_then_the_stream_ends() -> anyhow::Result<()> 
             let before = u64::try_from(session.log().len())?;
             let expected = steps(&after, watcher, before)?;
             let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
-            next_messages(&mut stream, 1).await?;
+            next_messages(&mut stream, 2).await?;
 
             act(address, table_id, before, action).await??;
             let received = next_messages(&mut stream, expected.len()).await?;
@@ -833,14 +878,20 @@ fn a_subscriber_gets_steps_taken_one_after_the_other() -> anyhow::Result<()> {
             let watching = player_in(&players, watcher)?;
             let second_player = player_in(&players, second_seat)?;
             let before = u64::try_from(session.log().len())?;
-            let expected = steps(&after, watcher, before)?;
+            let mut expected = steps(&after, watcher, before)?;
+            expected.insert(1, time_left()?);
+            let mut last = 1;
+            if !matches!(after.status(), engine::Status::Over(_)) {
+                expected.push(time_left()?);
+                last = 2;
+            }
             let mut stream = subscription_as(address, &watching, table_id.clone()).await??;
-            next_messages(&mut stream, 1).await?;
+            next_messages(&mut stream, 2).await?;
 
             act(address, table_id.clone(), before, first).await??;
-            let mut received = next_messages(&mut stream, 1).await?;
+            let mut received = next_messages(&mut stream, 2).await?;
             act_as(address, &second_player, table_id, before + 1, second).await??;
-            received.extend(next_messages(&mut stream, 1).await?);
+            received.extend(next_messages(&mut stream, last).await?);
 
             ensure!(
                 received == expected,
@@ -895,9 +946,7 @@ async fn a_subscription_ends_as_unavailable_when_the_server_shuts_down() -> anyh
     let table = NewTable::<Tressette>::new(Config::default(), seating(Seat::North)?)?;
     let table_id = stored(Table::start(table, unshuffled_deal()?)?).await?;
     let mut stream = subscription(address, table_id).await??;
-    timeout(STEP_WAIT, stream.message())
-        .await
-        .context("no snapshot")??;
+    next_messages(&mut stream, 2).await?;
 
     shut_down
         .send(())
@@ -926,7 +975,11 @@ async fn a_server_starting_up_plays_a_card_for_a_late_player() -> anyhow::Result
     let address = spawn_server().await?;
     let before = u64::try_from(session.log().len())?;
     let mut stream = subscription_since(address, PLAYER, table_id, before).await??;
-    let received = next_messages(&mut stream, 1).await?;
+    let mut received = next_messages(&mut stream, 1).await?;
+    // The time left comes first when the card is not yet played.
+    if received == [time_left()?] {
+        received = next_messages(&mut stream, 1).await?;
+    }
 
     // Any card the player to act may play.
     let seat = *session.status().to_act().first().context("nobody to act")?;
@@ -939,6 +992,35 @@ async fn a_server_starting_up_plays_a_card_for_a_late_player() -> anyhow::Result
     ensure!(
         expected.contains(&received),
         "got {received:?}, expected one of {expected:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subscriber_sees_the_time_left_for_the_turn() -> anyhow::Result<()> {
+    let table = NewTable::<Tressette>::new(Config::default(), seating(Seat::North)?)?;
+    let table_id = stored(Table::start(table, unshuffled_deal()?)?).await?;
+    let little = Duration::from_secs(5);
+    set_turn_time_left(&table_id.value, little).await?;
+    let address = spawn_server().await?;
+
+    let mut stream = subscription(address, table_id).await??;
+    timeout(STEP_WAIT, stream.message())
+        .await
+        .context("no snapshot")??;
+    let next = timeout(STEP_WAIT, stream.message())
+        .await
+        .context("no time left arrived")??;
+
+    let left = match next.and_then(|message| message.kind) {
+        Some(Kind::Clock(table_wire::Clock {
+            kind: Some(table_wire::clock::Kind::PerMove(table_wire::PerMoveClock { left })),
+        })) => left.map(Duration::try_from).transpose()?,
+        other => bail!("got {other:?}, expected the time left"),
+    };
+    ensure!(
+        left.is_some_and(|left| !left.is_zero() && left <= little),
+        "got {left:?}, expected at most {little:?}"
     );
     Ok(())
 }

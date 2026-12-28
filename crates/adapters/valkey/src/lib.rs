@@ -557,7 +557,7 @@ fn seating_table(player: PlayerId, entry: &StreamId) -> anyhow::Result<TableId> 
 /// The writes storing `table` under `id`, with its players seated at it, as one transaction, and
 /// the rules and players of the table.
 fn table_writes(id: TableId, table: &AnyTable) -> (Pipeline, wire::Config, Vec<PlayerId>) {
-    let (game, players, seats, records) = match table {
+    let (game, players, seats, records, turn) = match table {
         AnyTable::Tressette(table) => (
             Game::Tressette((*table.config()).into()),
             table
@@ -576,6 +576,11 @@ fn table_writes(id: TableId, table: &AnyTable) -> (Pipeline, wire::Config, Vec<P
                 .cloned()
                 .map(tressette_record)
                 .collect::<Vec<_>>(),
+            if table.is_over() {
+                Turn::End
+            } else {
+                Turn::Start
+            },
         ),
     };
     let config = wire::Config {
@@ -588,7 +593,7 @@ fn table_writes(id: TableId, table: &AnyTable) -> (Pipeline, wire::Config, Vec<P
         .ignore()
         .hset_multiple(seats_key(id), &seats)
         .ignore();
-    pipe.add_command(turns::save_steps(id, StepNo(0), &records, Turn::Start))
+    pipe.add_command(turns::save_steps(id, StepNo(0), &records, turn))
         .ignore();
     for &player in &players {
         pipe.xadd_maxlen(

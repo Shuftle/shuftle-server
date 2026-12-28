@@ -124,8 +124,7 @@ impl Store {
             let Some(deadline) = deadline else {
                 continue;
             };
-            let now = Duration::from_secs(seconds) + Duration::from_micros(microseconds);
-            let left = Duration::from_micros(deadline).saturating_sub(now);
+            let left = time_left(deadline, seconds, microseconds);
             if !left.is_zero() {
                 return Ok(NextTurn::Due(left));
             }
@@ -142,4 +141,28 @@ impl Store {
             return Ok(NextTurn::Overdue { id, table });
         }
     }
+
+    /// How long the current turn at the table `id` has left, unless no turn is timed there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept Valkey from answering.
+    pub async fn turn_left(&self, id: TableId) -> anyhow::Result<Option<Duration>> {
+        let mut connection = self.connection.clone();
+        let (deadline, (seconds, microseconds)): (Option<u64>, (u64, u64)) = redis::pipe()
+            .atomic()
+            .zscore(TURNS_KEY, id.to_string())
+            .cmd("TIME")
+            .query_async(&mut connection)
+            .await
+            .with_context(|| format!("reading the time left at table {id}"))?;
+        Ok(deadline.map(|deadline| time_left(deadline, seconds, microseconds)))
+    }
+}
+
+/// How long until `deadline`, in microseconds of Valkey's time, when that time is `seconds` and
+/// `microseconds`: none once it is past.
+fn time_left(deadline: u64, seconds: u64, microseconds: u64) -> Duration {
+    let now = Duration::from_secs(seconds) + Duration::from_micros(microseconds);
+    Duration::from_micros(deadline).saturating_sub(now)
 }

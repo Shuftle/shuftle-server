@@ -9,9 +9,10 @@ use anyhow::{Context, anyhow};
 use fail_parallel::FailPointRegistry;
 use identity::PlayerId;
 use proto::shuftle::table::v1alpha1::{
-    ActRequest, ActResponse, LeaveTableRequest, LeaveTableResponse, RejoinTableRequest,
-    RejoinTableResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse, Update, View, action,
-    subscribe_response::Kind, table_service_server::TableService, update, view::Game,
+    ActRequest, ActResponse, Clock, LeaveTableRequest, LeaveTableResponse, PerMoveClock,
+    RejoinTableRequest, RejoinTableResponse, Snapshot, Step, SubscribeRequest, SubscribeResponse,
+    Update, View, action, clock, subscribe_response::Kind, table_service_server::TableService,
+    update, view::Game,
 };
 use shuftlib::{
     rand::{
@@ -55,7 +56,7 @@ impl TableService for Tables {
         let player = caller(&request)?;
         let request = request.into_inner();
         let id = table_id(request.table_id)?;
-        let (seat, first) = match self.store.load_table(id).await.map_err(load_status)? {
+        let (seat, mut first) = match self.store.load_table(id).await.map_err(load_status)? {
             AnyTable::Tressette(table) => {
                 let seat = table.seat_of(player).map_err(not_seated_status)?;
                 let last = step_no(table.log().len())?;
@@ -79,6 +80,7 @@ impl TableService for Tables {
                 (seat, first)
             }
         };
+        first.messages.extend(clock_message(&self.store, id).await?);
         let follower = self
             .store
             .follower(id, FOLLOW_BLOCK)
@@ -263,11 +265,31 @@ async fn next_steps(
         .await
         .map_err(internal_status)?;
     let AnyTable::Tressette(table) = store.load_table(id).await.map_err(load_status)?;
+    let mut messages = tressette_steps(&table, seat, last)?;
+    messages.extend(clock_message(store, id).await?);
     Ok(NewSteps {
-        messages: tressette_steps(&table, seat, last)?,
+        messages,
         last: step_no(table.log().len())?,
         over: table.is_over(),
     })
+}
+
+/// The time left for the turn at the table `id`, unless no turn is timed there.
+async fn clock_message(store: &Store, id: TableId) -> Result<Option<Kind>, Status> {
+    store
+        .turn_left(id)
+        .await
+        .map_err(internal_status)?
+        .map(|left| {
+            let left = left
+                .try_into()
+                .context("the time left should fit a protocol duration. This is a bug.")
+                .map_err(internal_status)?;
+            Ok(Kind::Clock(Clock {
+                kind: Some(clock::Kind::PerMove(PerMoveClock { left: Some(left) })),
+            }))
+        })
+        .transpose()
 }
 
 /// The steps of `table` after step `since`, as `seat` sees them.
