@@ -465,6 +465,38 @@ pub async fn block_table_steps(table_id: &str) -> anyhow::Result<()> {
         .with_context(|| format!("blocking the steps of table {table_id}"))
 }
 
+/// Makes the rules of the match `offer_id` unreadable.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from doing so.
+pub async fn garble_offer_rules(offer_id: &str) -> anyhow::Result<()> {
+    garble(&format!("offer:{offer_id}:rules")).await
+}
+
+/// Makes the config of the table `table_id` unreadable.
+///
+/// # Errors
+///
+/// Returns the error that kept the test Valkey from doing so.
+pub async fn garble_table_config(table_id: &str) -> anyhow::Result<()> {
+    garble(&format!("table:{table_id}:config")).await
+}
+
+/// Replaces what `key` holds with bytes that decode as nothing, keeping its time to live.
+async fn garble(key: &str) -> anyhow::Result<()> {
+    let mut connection = test_valkey().await?;
+    redis::cmd("SET")
+        .arg(key)
+        .arg(&[u8::MAX])
+        .arg("XX")
+        .arg("KEEPTTL")
+        .query_async::<String>(&mut connection)
+        .await
+        .with_context(|| format!("garbling {key}"))?;
+    Ok(())
+}
+
 /// A connection to the test Valkey.
 async fn test_valkey() -> anyhow::Result<MultiplexedConnection> {
     let url = test_valkey_url()?;

@@ -30,8 +30,9 @@ use shuftlib::{
 };
 use tables::{Move, NewTable, StepNo, Table};
 use test_utils::{
-    Claims, TestKey, check_against_server, connections_named, dealt_table, set_table_ttl,
-    set_time_to_answer, spawn_server, spawn_server_until, test_store, unshuffled_deal,
+    Claims, TestKey, capture_logs, check_against_server, connections_named, dealt_table,
+    garble_offer_rules, set_table_ttl, set_time_to_answer, spawn_server, spawn_server_until,
+    test_store, unshuffled_deal,
 };
 use tokio::{
     sync::oneshot,
@@ -1332,6 +1333,71 @@ async fn a_server_starting_up_starts_the_matches_already_accepted() -> anyhow::R
             }))
         ),
         "got {next:?}, expected a game"
+    );
+    Ok(())
+}
+
+/// Queues four new players and has them all accept the match they make, with no server running.
+/// Returns the match's id and its first player.
+async fn accepted_without_a_server() -> anyhow::Result<(String, String)> {
+    let store = test_store().await?;
+    let config = rules(Config::default());
+    let players: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut followers = Vec::new();
+    for player in &players {
+        let id: PlayerId = player.parse()?;
+        followers.push(store.player_follower(id, Duration::from_secs(10)).await?);
+        store.enqueue(id, &config).await?;
+    }
+    store.offer_match(&config).await?.context("no match")?;
+    let Standing::Current {
+        offer: Some(offer), ..
+    } = followers
+        .first_mut()
+        .context("four players")?
+        .standing()
+        .await?
+    else {
+        anyhow::bail!("expected an offer");
+    };
+    for player in &players {
+        store.accept_offer(player.parse()?, &offer.id).await?;
+    }
+    let first = players.into_iter().next().context("four players")?;
+    Ok((offer.id, first))
+}
+
+#[tokio::test]
+async fn a_match_that_cannot_be_read_does_not_hold_up_the_others() -> anyhow::Result<()> {
+    let (logs, _guard) = capture_logs();
+    let (broken, _) = accepted_without_a_server().await?;
+    garble_offer_rules(&broken).await?;
+    let (_, player) = accepted_without_a_server().await?;
+
+    let address = spawn_server().await?;
+
+    let mut watcher = watch(address, &player).await?;
+    let mut next = next_message(&mut watcher).await?;
+    // The watch may see the match before its game has started.
+    if let Some(Kind::Gameflow(Gameflow {
+        phase: Some(Phase::MatchProposed(_)),
+    })) = next.as_ref().and_then(|message| message.kind.as_ref())
+    {
+        next = next_message(&mut watcher).await?;
+    }
+    ensure!(
+        matches!(
+            next.as_ref().and_then(|message| message.kind.as_ref()),
+            Some(Kind::Gameflow(Gameflow {
+                phase: Some(Phase::InGame(_)),
+            }))
+        ),
+        "got {next:?}, expected a game"
+    );
+    let logged = logs.text()?;
+    ensure!(
+        logged.contains(&format!("cannot read the match {broken}")),
+        "expected the broken match to be logged: {logged}"
     );
     Ok(())
 }

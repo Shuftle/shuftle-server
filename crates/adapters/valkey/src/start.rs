@@ -1,6 +1,7 @@
 //! Starting the games of the matches every player has accepted.
 
 use std::{collections::HashMap, time::Duration};
+use tracing::error;
 
 use anyhow::Context;
 use proto::shuftle::table::v1alpha1::{self as wire, config::Game};
@@ -62,11 +63,12 @@ pub struct ReadyFollower {
 }
 
 impl ReadyFollower {
-    /// Every match accepted by all its players whose game has not started.
+    /// Every match accepted by all its players whose game has not started, without those that
+    /// cannot be read.
     ///
     /// # Errors
     ///
-    /// Returns the error that kept Valkey from answering, or why a match cannot be read.
+    /// Returns the error that kept Valkey from answering.
     pub async fn matches(&mut self) -> anyhow::Result<Vec<ReadyMatch>> {
         let connection = &mut self.notes.connection;
         let ids: Vec<String> = connection
@@ -89,19 +91,11 @@ impl ReadyFollower {
                     .with_context(|| format!("dropping the match {id}"))?;
                 continue;
             };
-            let config = <wire::Config as prost::Message>::decode(rules.as_slice()).context(
-                "the rules of a match should decode, as the server wrote them. This is a bug.",
-            )?;
-            let table = match config
-                .game
-                .context("the rules of a match should name a game. This is a bug.")?
-            {
-                Game::Tressette(config) => AnyNewTable::Tressette(tressette_table(config, seats)?),
-            };
-            let id = id.parse().with_context(|| {
-                format!("the match {id:?} should have a table id. This is a bug.")
-            })?;
-            matches.push(ReadyMatch { id, table });
+            match ready_match(&id, &rules, seats) {
+                Ok(accepted) => matches.push(accepted),
+                // Left waiting: a server of another version may be able to read it.
+                Err(error) => error!(error = format!("{error:#}"), "cannot read the match {id}"),
+            }
         }
         Ok(matches)
     }
@@ -114,6 +108,26 @@ impl ReadyFollower {
     pub async fn wait(&mut self) -> anyhow::Result<()> {
         self.notes.wait().await
     }
+}
+
+/// The match `id` as stored, with its `rules` and `seats`.
+fn ready_match(
+    id: &str,
+    rules: &[u8],
+    seats: HashMap<String, String>,
+) -> anyhow::Result<ReadyMatch> {
+    let config = <wire::Config as prost::Message>::decode(rules)
+        .context("the rules of a match should decode, as the server wrote them. This is a bug.")?;
+    let table = match config
+        .game
+        .context("the rules of a match should name a game. This is a bug.")?
+    {
+        Game::Tressette(config) => AnyNewTable::Tressette(tressette_table(config, seats)?),
+    };
+    let id = id
+        .parse()
+        .with_context(|| format!("the match {id:?} should have a table id. This is a bug."))?;
+    Ok(ReadyMatch { id, table })
 }
 
 /// A match every player has accepted, waiting for its game.
